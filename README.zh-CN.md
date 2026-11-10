@@ -12,7 +12,7 @@
 
 > **状态：0.1.0（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
 
-English README: [README.md](README.md)。
+English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md)。
 
 ## 特性
 
@@ -143,20 +143,20 @@ docs/           使用说明（中文）
 
 ## 文档
 
-- [docs/使用说明.md](docs/使用说明.md) —— 完整使用说明：CLI 参考、Python API、
+- [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) —— 完整使用说明：CLI 参考、Python API、
   模型契约、故障排查。
-- [README.md](README.md) —— 英文 README。
+- [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md) —— 英文 README。
 
 ## 参与贡献
 
-见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全漏洞报告见 [SECURITY.md](SECURITY.md)。
+见 [CONTRIBUTING.md](https://github.com/hoare211/bbpe_rs/blob/main/CONTRIBUTING.md)。安全漏洞报告见 [SECURITY.md](https://github.com/hoare211/bbpe_rs/blob/main/SECURITY.md)。
 
 ## 许可证
 
 本项目采用双许可，你可任选其一：
 
-- Apache License 2.0（[LICENSE-APACHE](LICENSE-APACHE)）
-- MIT（[LICENSE-MIT](LICENSE-MIT)）
+- Apache License 2.0（[LICENSE-APACHE](https://github.com/hoare211/bbpe_rs/blob/main/LICENSE-APACHE)）
+- MIT（[LICENSE-MIT](https://github.com/hoare211/bbpe_rs/blob/main/LICENSE-MIT)）
 
 这是 Rust 生态的常见做法：选择最适合你项目的许可证即可。
 

@@ -16,7 +16,7 @@ validated for self-consistency on load.
 > **Status: 0.1.0 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
-中文说明见 [README.zh-CN.md](README.zh-CN.md)。
+中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。
 
 ## Highlights
 
@@ -155,20 +155,20 @@ docs/           usage manual (Chinese)
 
 ## Documentation
 
-- [docs/使用说明.md](docs/使用说明.md) — full usage manual: CLI reference,
+- [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) — full usage manual: CLI reference,
   Python API, model contract, troubleshooting (Chinese).
-- [README.zh-CN.md](README.zh-CN.md) — Chinese README.
+- [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md) — Chinese README.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/hoare211/bbpe_rs/blob/main/CONTRIBUTING.md). Security reports: [SECURITY.md](https://github.com/hoare211/bbpe_rs/blob/main/SECURITY.md).
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/hoare211/bbpe_rs/blob/main/LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](https://github.com/hoare211/bbpe_rs/blob/main/LICENSE-MIT))
 
 at your option. This is the usual Rust dual-license arrangement: you may pick
 whichever license suits your project.

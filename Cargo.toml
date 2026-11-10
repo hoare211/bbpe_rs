@@ -14,6 +14,22 @@ keywords = ["bpe", "tokenizer", "nlp", "text-processing", "vocabulary"]
 categories = ["text-processing", "command-line-utilities"]
 # bin 全部显式声明，关闭自动发现避免归属不明
 autobins = false
+# crates.io 只需要能构建 Rust 库/二进制的文件。Python 包装、基准脚本、CI 配置
+# 与中文手册属于仓库侧资产，不进发布包（也避免 tar 内的非 ASCII 路径）。
+exclude = [
+    "bench/",
+    "python/",
+    "docs/",
+    ".github/",
+    "pyproject.toml",
+    "run_pipeline.py",
+    "run_pipeline_hf.py",
+]
+
+# docs.rs 用空 feature 集构建：默认已不启用 pyo3，这里显式钉住，
+# 避免以后有人改动 default 时把 Python 依赖带进文档构建。
+[package.metadata.docs.rs]
+no-default-features = true
 
 [lib]
 # 同时编译为 Rust 库 (rlib) 和 Python 动态链接库 (cdylib)
@@ -21,9 +37,15 @@ crate-type = ["rlib", "cdylib"]
 name = "bbpe_rs"
 
 [features]
-# 默认带上 Python 绑定（maturin develop 用）。
-# 纯 CLI 发布请用 --no-default-features：不拉 pyo3，编译更快、产物更小。
-default = ["python-extension"]
+# 默认**不**启用任何可选依赖：crates.io 上 `cargo add bbpe_rs` 的 Rust 用户
+# 拿到的是纯核心库，不会被 pyo3 牵连。
+#
+# 这里曾有历史包袱：原本 default = ["python-extension"]，图的是 `maturin develop`
+# 免参数。但 pyo3 的 `extension-module` 语义是"不链接 libpython"，只能由最终
+# 构建者启用；作为 default feature 发布出去，下游一旦编译 bin 或测试二进制就会
+# 撞上 `_Py*` 未定义符号。Python 扩展改为由 pyproject.toml 的
+# [tool.maturin] features 显式开启。
+default = []
 # 仅在需要编译为 Python 扩展时激活 pyo3
 python-extension = ["pyo3"]
 

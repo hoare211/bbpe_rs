@@ -43,3 +43,6 @@ logits = [
 python-source = "python"
 # 指定 Rust 编译出来的库叫什么名字，以及它会被放在 Python 包的哪个层级下
 module-name = "bbpe_tokenizer.bbpe_rs"
+# pyo3 绑定不再是 Cargo 的 default feature（否则会污染 crates.io 上的 Rust 用户），
+# Python 扩展构建在这里显式开启。
+features = ["python-extension"]
