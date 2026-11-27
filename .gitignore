@@ -17,9 +17,10 @@ __pycache__/
 *.so
 .pytest_cache/
 .mypy_cache/
-.venv/
+.venv*/
 venv/
 *.egg-info/
+uv.lock
 
 # Editors and OS files
 .idea/
@@ -31,3 +32,14 @@ perf.data*
 profile*.gz
 *.folded
 dhat-heap.json
+
+# Local models, review checkouts and benchmark run artifacts
+/model_learn_tokenizer/
+/model_learn_tokenizer_hf/
+/tests_tokenizer.json
+/tests_corpus.txt
+/review-check-*/
+/bench/200G规模语料/data/
+/bench/200G规模语料/output/
+/bench/200G规模语料/runs/
+/bench/binding_attribution/results/

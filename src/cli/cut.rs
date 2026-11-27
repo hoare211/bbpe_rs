@@ -9,7 +9,7 @@
 // 单位：`--vocab` 是**总词表大小**（256 基础字节 + merges 数），与 train / sweep 同口径。
 // 例：想要 100,000 个 merges ⟹ `--vocab 100256`。
 
-use super::util::{CliResult, ensure_parent, k_to_vocab, looks_like_k, vocab_to_k};
+use super::util::{CliResult, ensure_parent, k_to_vocab, looks_like_k, same_path, vocab_to_k};
 use crate::tokenizer::{BpeState, LoadOptions};
 use std::error::Error;
 
@@ -20,6 +20,15 @@ use std::error::Error;
 /// `256 + k + special_tokens.len()`（`truncate_to_k` 会把 special 重新注入），
 /// 此前按 `256 + k` 打印，与 `st.vocab.len()` 自相矛盾。
 pub fn cut_loaded(st: &mut BpeState, output: &str, vocab: usize) -> Result<usize, Box<dyn Error>> {
+    cut_loaded_cancel(st, output, vocab, None)
+}
+
+pub(super) fn cut_loaded_cancel(
+    st: &mut BpeState,
+    output: &str,
+    vocab: usize,
+    cancel: crate::tokenizer::CancelCheck<'_>,
+) -> Result<usize, Box<dyn Error>> {
     if vocab <= 256 {
         return Err("--vocab 是总词表大小（256 基础字节 + merges 数），必须 > 256".into());
     }
@@ -39,7 +48,7 @@ pub fn cut_loaded(st: &mut BpeState, output: &str, vocab: usize) -> Result<usize
         }
     }
     ensure_parent(output)?;
-    st.save(output)?;
+    st.save_cancel(output, cancel)?;
     Ok(k)
 }
 
@@ -50,6 +59,7 @@ pub fn cut_model(
     vocab: usize,
     allow_legacy: bool,
 ) -> Result<usize, Box<dyn Error>> {
+    reject_source_output_alias(model, output)?;
     let mut st = BpeState::load_with_options(
         model,
         LoadOptions {
@@ -69,6 +79,13 @@ pub fn cut_model(
         st.special_tokens.len()
     );
     Ok(k)
+}
+
+pub(super) fn reject_source_output_alias(model: &str, output: &str) -> CliResult {
+    if same_path(model, output) {
+        return Err("--model 与 --output 指向同一个文件（含别名）：拒绝覆盖源模型".into());
+    }
+    Ok(())
 }
 
 pub fn run(args: Vec<String>) -> CliResult {
@@ -91,6 +108,7 @@ pub fn run(args: Vec<String>) -> CliResult {
     if model.is_empty() || output.is_empty() || vocab == 0 {
         return Err("必须提供 --model / --output / --vocab".into());
     }
+    reject_source_output_alias(&model, &output)?;
     if looks_like_k(vocab) {
         println!(
             "⚠️  --vocab 用总词表口径：{} 看起来像 merges 数 K；若你指的是 K={}，请写 {}",
@@ -100,6 +118,7 @@ pub fn run(args: Vec<String>) -> CliResult {
         );
     }
 
+    let cancel = super::util::sigint_cancel_token();
     let mut st = BpeState::load_with_options(
         &model,
         LoadOptions {
@@ -121,7 +140,7 @@ pub fn run(args: Vec<String>) -> CliResult {
         vocab_to_k(vocab)
     );
 
-    let k = cut_loaded(&mut st, &output, vocab)?;
+    let k = cut_loaded_cancel(&mut st, &output, vocab, Some(&cancel))?;
     println!(
         "  产出: {} | 词表 {} 项 | merges {}",
         output,

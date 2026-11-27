@@ -13,7 +13,7 @@
 // ⚠️ migrate 的 pattern **必须由用户显式指定**——猜 pattern 只是把 Q2
 //    "静默 fallback" 这个错误换个地方犯，故缺 --pattern 直接报错。
 
-use super::util::{CliResult, ensure_parent};
+use super::util::{CliResult, ensure_parent, same_path};
 // A4：不再导入 MODEL_FORMAT —— inspect 必须显示**文件里真实声明的** format，
 // 而不是这个常量，否则无论文件内容如何都会打印出 `bbpe-rs-model`。
 use crate::tokenizer::{BpeState, FORMAT_VERSION, LoadOptions};
@@ -173,7 +173,13 @@ pub fn run(args: Vec<String>) -> CliResult {
                 validate: false,
             },
         )?;
+        if same_path(&mig_in, &mig_out) {
+            return Err("migrate 输入与输出不能是同一路径或硬链接；禁止原地迁移".into());
+        }
         st.pre_tokenizer_pattern = pat.clone();
+        if let Err(e) = st.validate() {
+            return Err(format!("迁移后校验失败，未写出目标文件: {e}").into());
+        }
         ensure_parent(&mig_out)?;
         st.save(&mig_out)?;
 
@@ -185,14 +191,7 @@ pub fn run(args: Vec<String>) -> CliResult {
         println!("  输出: {mig_out}（format_version={FORMAT_VERSION}）");
         println!("  写入 pre_tokenizer_pattern: {}", brief_pattern(&pat));
         println!("  meta: 原样保留（若有）");
-        match st.validate() {
-            Ok(()) => println!("  ✅ 迁移后 V1–V5 自洽性校验通过"),
-            Err(e) => {
-                println!("  ❌ 迁移后校验仍失败：{e}");
-                println!("     （文件已写出，便于人工检查；该模型本身存在契约违规，非迁移所致）");
-                std::process::exit(1);
-            }
-        }
+        println!("  迁移后 V1–V5 自洽性校验通过");
         return Ok(());
     }
 
@@ -276,4 +275,44 @@ pub fn run(args: Vec<String>) -> CliResult {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_rejects_alias_and_preserves_invalid_destination() {
+        let dir = super::super::util::temp_path("inspect_migration", "");
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("legacy.json");
+        let target = dir.join("existing.json");
+        let vocab: std::collections::BTreeMap<String, Vec<u8>> = (0u16..256)
+            .map(|id| (id.to_string(), vec![id as u8]))
+            .collect();
+        let model = serde_json::json!({"vocab": vocab, "merges": {}, "added_tokens": {}});
+        std::fs::write(&source, serde_json::to_vec(&model).unwrap()).unwrap();
+        std::fs::write(&target, b"preserve me").unwrap();
+        let args = |output: &std::path::Path, pattern: &str| {
+            vec![
+                "--migrate".into(),
+                source.to_str().unwrap().into(),
+                output.to_str().unwrap().into(),
+                "--pattern".into(),
+                pattern.into(),
+            ]
+        };
+        assert!(run(args(&target, "[")).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve me");
+        assert!(run(args(&source, "(?s).+")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.join("hardlink.json");
+            std::fs::hard_link(&source, &alias).unwrap();
+            assert!(run(args(&alias, "(?s).+")).is_err());
+        }
+        run(args(&target, "(?s).+")).unwrap();
+        BpeState::load(target.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

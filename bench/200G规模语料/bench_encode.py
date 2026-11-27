@@ -91,6 +91,9 @@ def parse_jsonl_texts(raw_lines) -> tuple[list[str], dict[str, int]]:
         if not isinstance(text, str):
             counts["no_text"] += 1
             continue
+        if not text:
+            counts["empty"] += 1
+            continue
         lines.append(text)
         counts["ok"] += 1
     return lines, counts
@@ -103,18 +106,28 @@ def build_bench_text(lines: list[str], min_bytes: int, cap_bytes: int) -> str:
     当作文本编码，吞吐数字测的是"JSON 语料"而非真实文本。
     现在统一消费 main() 里解析好的 lines。
     """
+    lines = [line for line in lines if line]
     if not lines:
-        raise SystemExit("❌ 输入为空")
+        raise SystemExit("输入没有非空文本")
+    if min_bytes <= 0 or cap_bytes <= 0:
+        raise ValueError("min_bytes 和 cap_bytes 必须为正数")
     out = []
     total = 0
     i = 0
-    while total < min_bytes:
+    while total < min(min_bytes, cap_bytes):
         chunk = lines[i % len(lines)]
-        out.append(chunk)
-        total += len(chunk.encode("utf-8"))
-        i += 1
-        if total >= cap_bytes:
+        separator = 1 if out else 0
+        budget = cap_bytes - total - separator
+        if budget <= 0:
             break
+        chunk = chunk.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        if not chunk:
+            break
+        out.append(chunk)
+        total += separator + len(chunk.encode("utf-8"))
+        i += 1
+    if not out:
+        raise ValueError("cap_bytes 无法容纳一个 UTF-8 字符")
     return "\n".join(out)
 
 

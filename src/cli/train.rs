@@ -21,12 +21,12 @@
 // 三条保证由 tests/track_a_test.rs 常驻守护），本文件只做编排与上报。
 
 use super::util::{
-    CliResult, PEAK_MEM_FACTOR, TempFileGuard, available_ram_bytes, ensure_parent,
-    exceeds_memory_budget, human_bytes, peak_rss_gb, same_path, temp_path,
+    CliResult, PEAK_MEM_FACTOR, TempFileGuard, available_ram_bytes, commit_staged_outputs,
+    ensure_parent, exceeds_memory_budget, human_bytes, peak_rss_gb, same_path, temp_path,
 };
 use crate::reader::{CorpusReader, CorpusStats};
 use crate::sampling::SampleParams;
-use crate::tokenizer::{BpeState, SamplingMeta};
+use crate::tokenizer::{BpeState, SamplingMeta, create_staging_file};
 use crate::{BBPETrainer, TrainerConfig};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -168,6 +168,17 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
     // R4-22：输入/输出别名防护。采样边读边写同一文件会让输出污染输入、
     // 输入被自身截断（File::create 先截断为 0）；--sample-out/--heldout-out
     // 与 --input 别名时同理。与 cli/sample.rs 同口径。
+    //
+    // R04（2026-11-20 评审）：原矩阵漏了 `input/output` 与 `heldout_out/output`
+    // 两条。实测评测：`bbpe train --input corpus --output corpus` 退出 0，原始语料
+    // 被模型 JSON 原地替换；held-out 与模型同路径时先生成 held-out 再被模型覆盖。
+    // 现在四个输出/输入按**完整矩阵**两两比较，同一路径（含硬链接）一律拒绝。
+    if same_path(&a.input, &a.output) {
+        return Err(format!(
+            "--input 与 --output 指向同一个文件（{}）：模型文件会覆盖原始语料，拒绝执行",
+            a.input
+        ));
+    }
     if let Some(s) = &a.sample_out {
         if same_path(&a.input, s) {
             return Err(format!(
@@ -186,6 +197,13 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             return Err(format!(
                 "--input 与 --heldout-out 指向同一个文件（{}）：held-out 输出会覆盖原始语料",
                 a.input
+            ));
+        }
+        // R04：held-out 与模型同路径时，held-out 先写、模型后写并覆盖它，
+        // 用户拿到的"held-out 集"实际是模型 JSON。
+        if same_path(h, &a.output) {
+            return Err(format!(
+                "--heldout-out 与 --output 指向同一个文件（{h}）：held-out 语料会被模型文件覆盖"
             ));
         }
         if let Some(s) = &a.sample_out {
@@ -240,8 +258,16 @@ pub fn run(args: Vec<String>) -> CliResult {
     // ---------- 阶段 1：采样（可选）----------
     // 采样在**物理行**层面进行（与 sample_corpus 完全一致的语义），
     // 训练仍在采样产出的文件上跑 ⟹ 与"两步走"逐字节等价，只是不必落两步命令。
+    //
+    // D02 发布语义：`--sample-out` / `--heldout-out` 是用户可见产物，先写同目录
+    // 独占暂存文件，**采样完整成功后**再逐文件 rename 提交；采样中途取消/失败
+    // 不会改动目标文件。默认临时样本仍直接写临时路径并由 RAII 守卫清理。
+    // 两个输出分别提交：第二次 rename 失败时第一次已生效（部分提交边界已公开）。
+    let mut staged_outputs: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut _staging_guards: Vec<TempFileGuard> = Vec::new();
+
     let train_corpus = if sampling {
-        let path = match &a.sample_out {
+        let target = match &a.sample_out {
             Some(p) => {
                 ensure_parent(p)?;
                 std::path::PathBuf::from(p)
@@ -252,15 +278,28 @@ pub fn run(args: Vec<String>) -> CliResult {
 
         let fin = File::open(&a.input)?;
         let mut reader = BufReader::with_capacity(1 << 20, fin);
-        let mut train_w = BufWriter::with_capacity(1 << 20, File::create(&path)?);
-        // 文件一旦创建就交给守卫：采样中途的取消 / IO 错误都必须清理它
-        if is_temp {
-            _sample_guard = Some(TempFileGuard::new(path.clone()));
-        }
+        let (train_file, train_read_path) = if is_temp {
+            let f = File::create(&target)?;
+            // 文件一旦创建就交给守卫：采样中途的取消 / IO 错误都必须清理它
+            _sample_guard = Some(TempFileGuard::new(target.clone()));
+            (f, target.clone())
+        } else {
+            let (f, staging) = create_staging_file(target.to_string_lossy().as_ref())?;
+            _staging_guards.push(TempFileGuard::new(staging.clone()));
+            // 采样写暂存文件；提交（rename）后训练读**目标路径**。
+            // 若这里返回 staging，提交后它已不存在，训练会 ENOENT。
+            let train_path = target.clone();
+            staged_outputs.push((target, staging));
+            (f, train_path)
+        };
+        let mut train_w = BufWriter::with_capacity(1 << 20, train_file);
         let mut held_w = match &a.heldout_out {
             Some(p) => {
                 ensure_parent(p)?;
-                Some(BufWriter::with_capacity(1 << 20, File::create(p)?))
+                let (f, staging) = create_staging_file(p)?;
+                _staging_guards.push(TempFileGuard::new(staging.clone()));
+                staged_outputs.push((std::path::PathBuf::from(p), staging));
+                Some(BufWriter::with_capacity(1 << 20, f))
             }
             None => None,
         };
@@ -280,15 +319,18 @@ pub fn run(args: Vec<String>) -> CliResult {
         )
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::Interrupted {
-                "采样已被 Ctrl+C 取消；临时文件已清理，原始语料未做任何改动".to_string()
+                "采样已被 Ctrl+C 取消；暂存文件已清理，原始语料与目标文件未做任何改动".to_string()
             } else {
                 e.to_string()
             }
         })?;
+        // flush + fsync 把内核缓冲区落盘，再进入提交阶段。
         train_w.flush()?;
+        train_w.get_ref().sync_all()?;
         drop(train_w);
         if let Some(w) = held_w.as_mut() {
             w.flush()?;
+            w.get_ref().sync_all()?;
         }
         drop(held_w);
 
@@ -314,10 +356,19 @@ pub fn run(args: Vec<String>) -> CliResult {
         if is_temp {
             println!("  采样语料: 临时文件（训练结束后自动删除；加 --sample-out 可保留）");
         }
-        path.to_string_lossy().to_string()
+        train_read_path.to_string_lossy().to_string()
     } else {
         a.input.clone()
     };
+
+    // D02：采样一旦**完整成功**就提交（逐文件原子替换）。
+    // 两类保证同时成立：
+    //   ① 采样阶段取消/失败：目标文件逐字节不变（暂存文件被清理）；
+    //   ② 采样成功后的训练失败/取消：已提交的完整样本保留 —— 用户显式要求
+    //      保留的采样语料是采样阶段的产物，不应因后续阶段失败而丢失。
+    if sampling {
+        commit_staged_outputs(&mut staged_outputs)?;
+    }
 
     // 守卫已在文件创建时绑定（见阶段 1 内），这里只需确认它活到函数结束。
 
@@ -471,7 +522,7 @@ pub fn run(args: Vec<String>) -> CliResult {
                  第 K 次合并时仍有 pair 频次 ≥ min_frequency={}",
                 actual_merges, target_merges, a.min_frequency
             );
-            println!("     ⟹ 推论 7 生效：m=2 与 m=100 输出 bit-identical，严格/近似模式合一。");
+            println!("     仅确认本次阈值达到目标；不同 min_frequency 的模型是否一致须独立验证。");
         }
         Some("min_frequency_terminated") => {
             println!(

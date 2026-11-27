@@ -166,6 +166,7 @@ def test_r4_17_valid_continuations_match_leading(fsm_core):
 
 # ---------- logits 处理器（需 transformers；环境未装则 skip） ----------
 
+@pytest.mark.inference
 def test_logits_processor_instantiation_and_mask(fsm_core):
     pytest.importorskip("transformers")
     import torch

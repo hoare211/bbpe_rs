@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""download_corpus.py — HF 成品语料的按量下载（对应《数据下载与预处理.md》§5）。
+"""download_corpus.py — HF 成品语料的按量下载。
 
 为什么不是 `huggingface-cli download` 一把梭：
   1. 大语料动辄几百 GB~3.8TB，全下浪费磁盘和带宽；本工具支持 --target-gb 到量即停；

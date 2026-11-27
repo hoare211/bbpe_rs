@@ -64,7 +64,7 @@ pub fn run(args: Vec<String>) -> CliResult {
             "bbpe decode: {} ids ⟹ {} 字节（词表 {} 项）",
             ids.len(),
             text.len(),
-            tok.state.vocab.len()
+            tok.state().vocab.len()
         );
         // R4-26：注释与行为必须一致。解码文本**原样**写到 stdout（不加引号、
         // 不做任何转义）；末尾若无换行则补一个 —— 这是为了终端/管道友好

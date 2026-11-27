@@ -70,6 +70,14 @@ pub fn run(args: Vec<String>) -> CliResult {
         }
     }
 
+    let cancel = super::util::sigint_cancel_token();
+    let check_cancel = || -> CliResult {
+        if cancel.is_cancelled() {
+            return Err("sweep 被取消（Ctrl+C）".into());
+        }
+        Ok(())
+    };
+
     // 载入 K_max 模型（只需一次）
     let full = BBPETokenizer::load_with_options(
         &model,
@@ -78,7 +86,7 @@ pub fn run(args: Vec<String>) -> CliResult {
             validate: true,
         },
     )?;
-    let total_available = full.state.merges.len();
+    let total_available = full.state().merges.len();
     println!("== bbpe sweep（单次训练，扫描全部规模） ==");
     println!(
         "  模型: {} | 可用 merges {}（K_max）⟹ 最大总词表 {}",
@@ -114,6 +122,7 @@ pub fn run(args: Vec<String>) -> CliResult {
     let mut prev_k: Option<usize> = None;
 
     for &vocab in &vocabs {
+        check_cancel()?;
         // 总词表 → merges 数；超出 K_max 自动钳制（truncate_to_k 内 min）
         let k = vocab_to_k(vocab).min(total_available);
 
@@ -121,7 +130,7 @@ pub fn run(args: Vec<String>) -> CliResult {
         // m6：改走 `cut_loaded` —— 直接 `truncate_to_k` + `save` 会让落盘模型的
         // meta.train.actual_merges 仍是 K_max 的训练值（inspect 展示失真）。
         // cut_loaded 同时修正 actual_merges 并记录 truncated_from 出身。
-        let mut st = full.state.clone();
+        let mut st = full.state().clone();
         cut_loaded(&mut st, &tmp_str, k_to_vocab(k))?;
         let actual_vocab = st.vocab.len();
         let tok = BBPETokenizer::load(&tmp_str)?;
@@ -142,14 +151,21 @@ pub fn run(args: Vec<String>) -> CliResult {
         // R4-7：held-out 读取也走严格迭代器（IO 错误不再被当 EOF，否则
         // bytes/token 会按截断语料计算，静默失真）
         for line in reader.iter_lines_checked(None)? {
+            check_cancel()?;
             let line = line?;
             bytes += line.len() as u64;
-            tokens += tok.encode_ordinary(&line).len() as u64;
+            tokens += tok
+                .encode_ordinary_checked_cancel(&line, Some(&cancel))?
+                .len() as u64;
             if bytes >= max_bytes {
                 break;
             }
         }
-        let bpt = bytes as f64 / tokens.max(1) as f64;
+        check_cancel()?;
+        if bytes == 0 || tokens == 0 {
+            return Err("held-out 必须包含可严格编码的非空文本".into());
+        }
+        let bpt = bytes as f64 / tokens as f64;
         if first_bpt.is_none() {
             first_bpt = Some(bpt);
         }
@@ -198,9 +214,10 @@ pub fn run(args: Vec<String>) -> CliResult {
     if !export_at.is_empty() {
         println!();
         println!("== 导出 ==");
-        for &v in &export_at {
+        export_sequence(&export_at, &cancel, |v| {
             let out = std::path::Path::new(&dir).join(format!("{stem}_{v}.json"));
             let out_s = out.to_string_lossy().to_string();
+            super::cut::reject_source_output_alias(&model, &out_s)?;
             ensure_parent(&out_s)?;
             let mut st = BpeState::load_with_options(
                 &model,
@@ -209,7 +226,7 @@ pub fn run(args: Vec<String>) -> CliResult {
                     validate: true,
                 },
             )?;
-            let k = cut_loaded(&mut st, &out_s, v)?;
+            let k = super::cut::cut_loaded_cancel(&mut st, &out_s, v, Some(&cancel))?;
             println!(
                 "  总词表 {}（256 + {} merges）⟹ {}",
                 k_to_vocab(k),
@@ -224,7 +241,8 @@ pub fn run(args: Vec<String>) -> CliResult {
                     total_available
                 );
             }
-        }
+            Ok(())
+        })?;
         println!("  提示：也可直接 bbpe cut --model {model} --vocab <总词表> --output <路径>");
     } else {
         // 不导出也给出可直接复制的命令，杜绝单位心算
@@ -245,5 +263,95 @@ pub fn run(args: Vec<String>) -> CliResult {
             .join(",");
         println!("    或加 --export-at {list} 让本命令直接导出");
     }
+    if export_at.is_empty() {
+        check_cancel()?;
+    }
     Ok(())
+}
+
+fn export_sequence(
+    targets: &[usize],
+    cancel: &crate::cancel::CancelToken,
+    mut export: impl FnMut(usize) -> CliResult,
+) -> CliResult {
+    for (committed, &target) in targets.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(format!(
+                "sweep 被取消（Ctrl+C）；已提交 {committed}/{} 个导出文件，已提交文件保留",
+                targets.len()
+            )
+            .into());
+        }
+        export(target).map_err(|error| -> Box<dyn std::error::Error> {
+            format!(
+                "sweep 导出停止：{error}；已提交 {committed}/{} 个导出文件，已提交文件保留",
+                targets.len()
+            )
+            .into()
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cancel::{CancelReason, CancelToken};
+
+    #[test]
+    fn export_commit_boundary_partial_and_final_cancel() {
+        for total in [1, 2] {
+            let dir = super::super::util::temp_path("bbpe_export_boundary", "");
+            std::fs::create_dir(&dir).unwrap();
+            let output = dir.join("committed.json");
+            let mut state = BpeState {
+                vocab: (0..256).map(|id| (id, vec![id as u8])).collect(),
+                merges: Default::default(),
+                merges_fast: Default::default(),
+                special_tokens: Default::default(),
+                pre_tokenizer_pattern: "(?s).+".to_owned(),
+                max_chunk_bytes: crate::pre_tokenizer::DEFAULT_MAX_CHUNK_BYTES,
+                meta: None,
+                format_version: None,
+                format: None,
+                legacy_pattern_fallback: false,
+            };
+            let cancel = CancelToken::new();
+            let mut committed = Vec::new();
+            let result = export_sequence(&vec![260; total], &cancel, |target| {
+                super::super::cut::cut_loaded_cancel(
+                    &mut state,
+                    output.to_str().unwrap(),
+                    target,
+                    Some(&cancel),
+                )?;
+                committed.push(target);
+                cancel.cancel(CancelReason::User);
+                Ok(())
+            });
+            assert_eq!(committed, vec![260]);
+            assert!(BpeState::load(output.to_str().unwrap()).is_ok());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+            if total == 1 {
+                assert!(result.is_ok());
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("取消"));
+                assert!(message.contains("已提交 1/2"));
+            }
+        }
+    }
+
+    #[test]
+    fn export_commit_boundary_preserves_io_error() {
+        let cancel = CancelToken::new();
+        let result = export_sequence(&[260, 261], &cancel, |_| {
+            cancel.cancel(CancelReason::User);
+            Err(std::io::Error::other("rename failed").into())
+        });
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("rename failed"));
+        assert!(message.contains("已提交 0/2"));
+    }
 }

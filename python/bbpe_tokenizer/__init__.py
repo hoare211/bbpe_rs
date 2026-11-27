@@ -17,8 +17,14 @@
 需要该处理器时 `pip install bbpe_tokenizer[logits]`。
 """
 
-from collections.abc import Iterator
 from contextlib import contextmanager
+# R05（2026-11-20 评审）：`pyproject.toml` 声明 `requires-python = ">=3.8"`，
+# 但 `collections.abc.Iterator` 在 3.8 上**不支持运行期下标**
+# （`Iterator[CancellationToken]` 会在函数定义求值时抛 TypeError ⟹ 整个包
+# import 失败）。`typing.Iterator` 在所有声明支持的版本上都可下标，
+# 故统一用它；如需在注解里使用内建泛型（`list[int]`）请配合
+# `from __future__ import annotations`。
+from typing import Iterator
 
 from .config import TokenizerGlobalConfig
 from .core import BBTokenizer
@@ -34,12 +40,49 @@ from .bbpe_rs import (
     PatternFlavor,
     CancellationToken,
     TrainingCancelled,
+    # 只读连续编码结果：避免大批量 ID 物化成 list[int]
+    TokenBuffer,
+    DLPackTokens,
 )
 
+def _resolve_version() -> str:
+    """产品版本（D06）。
+
+    优先取安装元数据（wheel/sdist 安装后的真实版本）；在源码树内直接导入时
+    回退到 `pyproject.toml`。模型格式版本是**另一个**口径（`format_version=1`），
+    不要把文档里的历史代号 v2/v7/v8 当成产品版本。
+    """
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        return _pkg_version("bbpe_tokenizer")
+    except Exception:
+        pass
+    try:
+        import re
+        from pathlib import Path
+
+        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        text = pyproject.read_text(encoding="utf-8")
+        m = re.search(r'(?ms)^\[project\].*?^version\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "0.0.0+unknown"
+
+
+__version__ = _resolve_version()
+
 __all__ = [
+    # 产品版本（与 Cargo.toml / pyproject.toml 同一口径）
+    "__version__",
+
     # 高级业务层
     "TokenizerGlobalConfig",
     "BBTokenizer",
+    "TokenBuffer",
+    "DLPackTokens",
     "UTF8StrictLogitsProcessor",
 
     # 数据集读取与处理基建

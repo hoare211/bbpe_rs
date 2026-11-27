@@ -14,10 +14,37 @@
 //     与 rate 无关。修复前 held-out 命中行会跳过 trng ⟹ 同 seed 不同配置的
 //     样本互相独立，曾导致"嵌套对照"实验误判。
 //   - **--max-bytes 与 rate 无关**：截断点只依赖累计字节数 ⟹ 嵌套性在截断下也保持。
+//   - **两条流域分离（R12，2026-11-20 评审）**：held-out 流用 `domain_split_seed`
+//     派生种子，`heldout_seed == seed` 时不再退化成逐行同步（训练集必空）。
 //
 // 本模块的正确性由 tests/track_a_test.rs 常驻守护（嵌套性/互斥性/held-out 稳定性）。
 
 use std::io::{BufRead, Write};
+
+/// held-out 流的域分离标签（R12，2026-11-20 评审）。
+///
+/// 原实现让两个 `SplitMix64` 分别直接使用 `seed` 与 `heldout_seed`，且每行同步
+/// 推进。两者相等时 `u_train == u_held`，训练入选条件退化为
+/// `heldout_rate <= u < rate`，(rate, heldout_rate) = (0.2, 0.2) 时训练集**必空**，
+/// 而不是独立流应有的 `rate × (1 - heldout_rate)` ≈ 16%。这是配置层面完全合理、
+/// 结果却灾难性错误的情形，必须从根上消掉，而不是靠文档警告。
+///
+/// 做法：held-out 流使用 `domain_split(heldout_seed)` 派生种子。**训练流保持
+/// 原种子不变** —— 不启用 held-out 的绝大多数用法采样结果逐位不变；启用 held-out
+/// 的配置会得到不同的 held-out 划分（一次性漂移，同配置仍完全可复现）。
+const HELDOUT_STREAM_TAG: u64 = 0xD1B5_4A32_D192_ED03;
+
+/// 把一个用户种子映射到带域标签的新种子（splitmix64 混合一次，避免简单异或
+/// 在相邻种子上留下线性结构）。
+pub fn domain_split_seed(user_seed: u64, tag: u64) -> u64 {
+    let mut s = SplitMix64::new(user_seed ^ tag);
+    s.next_u64()
+}
+
+/// held-out 流的实际种子（公开给测试/诊断，语义见 [`HELDOUT_STREAM_TAG`]）。
+pub fn heldout_stream_seed(user_seed: u64) -> u64 {
+    domain_split_seed(user_seed, HELDOUT_STREAM_TAG)
+}
 
 /// splitmix64：小而快的确定性 PRNG，同种子必然复现。
 pub struct SplitMix64(u64);
@@ -65,7 +92,7 @@ pub struct SampleParams {
     pub heldout_rate: f64,
     /// held-out 采样 PRNG 种子（与 seed 独立）
     pub heldout_seed: u64,
-    /// 累计读入字节上限（达到即停，行完整保留）
+    /// 累计读入字节上限（达到即停，行完整保留；0 不读取任何行）
     pub max_bytes: u64,
 }
 
@@ -136,12 +163,25 @@ where
         ));
     }
 
+    let check_cancel = || {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "采样被取消",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+
+    // R12：held-out 流走域分离种子，保证 `heldout_seed == seed` 时两条流仍独立。
     let mut trng = SplitMix64::new(seed);
-    let mut hrng = SplitMix64::new(heldout_seed);
+    let mut hrng = SplitMix64::new(heldout_stream_seed(heldout_seed));
     let mut stats = SampleStats::default();
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
 
-    loop {
+    while stats.total_bytes < max_bytes {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
@@ -188,6 +228,7 @@ where
     if let Some(w) = held_out.as_mut() {
         w.flush()?;
     }
+    check_cancel()?;
     Ok(stats)
 }
 
@@ -208,6 +249,30 @@ mod tests {
     }
 
     #[test]
+    fn r24_zero_and_positive_byte_budgets_preserve_whole_lines() {
+        for (budget, expected) in [(0, 0), (1, 2), (2, 2), (3, 4)] {
+            let mut input = std::io::Cursor::new(b"a\nb\n".as_slice());
+            let mut train = Vec::new();
+            let mut held = Vec::new();
+            let stats = sample_lines(
+                &mut input,
+                &mut train,
+                Some(&mut held),
+                SampleParams {
+                    max_bytes: budget,
+                    ..params()
+                },
+            )
+            .unwrap();
+            assert_eq!(stats.total_bytes, expected);
+            assert_eq!(input.position(), expected);
+            assert_eq!(train.len() as u64, expected);
+            assert_eq!(stats.train_lines, expected / 2);
+            assert!(held.is_empty());
+        }
+    }
+
+    #[test]
     fn r6_1_sampling_loop_honors_cancel_token() {
         let token = CancelToken::new();
         token.cancel(CancelReason::User);
@@ -223,6 +288,137 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    /// R12（2026-11-20 评审）：`heldout_seed == seed` 是最容易被写出来的
+    /// "两个种子填一样"配置。原实现下两条流逐行同步 ⟹ `u_train == u_held`，
+    /// rate = heldout_rate = 0.2 时训练集**必空**。域分离后必须两边都非空。
+    #[test]
+    fn r12_equal_seeds_do_not_starve_training_set() {
+        let text = "line\n".repeat(5_000);
+        let mut train: Vec<u8> = Vec::new();
+        let mut held: Vec<u8> = Vec::new();
+        let s = sample_lines(
+            &mut BufReader::new(std::io::Cursor::new(text.as_bytes())),
+            &mut train,
+            Some(&mut held),
+            SampleParams {
+                rate: 0.2,
+                seed: 42,
+                heldout_rate: 0.2,
+                heldout_seed: 42,
+                max_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert!(
+            s.train_lines > 0,
+            "相同种子不得让训练集必空（实际 {} 行）",
+            s.train_lines
+        );
+        assert!(s.held_lines > 0, "held-out 必须采到行");
+        // 采样率量级应接近独立流：训练 ~rate×(1-heldout)，held-out ~heldout
+        assert!(s.train_lines < 5_000, "训练集不应接近全量");
+        assert!(s.train_lines + s.held_lines <= s.total_lines);
+    }
+
+    /// R12：域分离后仍保持"同配置逐位可复现"，且 held-out 流与训练流互不相关。
+    #[test]
+    fn r12_streams_are_deterministic_and_independent() {
+        assert_ne!(
+            heldout_stream_seed(42),
+            heldout_stream_seed(43),
+            "相邻种子必须派生出不同流"
+        );
+        let text = "abc\n".repeat(2_000);
+        let run = || {
+            let mut train: Vec<u8> = Vec::new();
+            let mut held: Vec<u8> = Vec::new();
+            sample_lines(
+                &mut BufReader::new(std::io::Cursor::new(text.as_bytes())),
+                &mut train,
+                Some(&mut held),
+                SampleParams {
+                    rate: 0.5,
+                    seed: 42,
+                    heldout_rate: 0.3,
+                    heldout_seed: 7,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+            (train, held)
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a, b, "同配置必须逐位可复现");
+    }
+
+    #[test]
+    fn followup_unique_lines_are_disjoint_nested_and_proportional() {
+        use std::collections::HashSet;
+        let text: String = (0..20_000).map(|i| format!("line-{i}\n")).collect();
+        for seed in [0, 7, 42] {
+            let run = |rate| {
+                let mut train = Vec::new();
+                let mut held = Vec::new();
+                sample_lines(
+                    &mut std::io::Cursor::new(text.as_bytes()),
+                    &mut train,
+                    Some(&mut held),
+                    SampleParams {
+                        rate,
+                        seed,
+                        heldout_rate: 0.2,
+                        heldout_seed: seed,
+                        max_bytes: u64::MAX,
+                    },
+                )
+                .unwrap();
+                let lines = |data: Vec<u8>| -> HashSet<String> {
+                    String::from_utf8(data)
+                        .unwrap()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                (lines(train), lines(held))
+            };
+            let (small, held) = run(0.2);
+            let (large, held_again) = run(0.5);
+            assert!(small.is_disjoint(&held));
+            assert!(small.is_subset(&large));
+            assert_eq!(held, held_again);
+            assert!((2800..3600).contains(&small.len()));
+            assert!((3500..4500).contains(&held.len()));
+        }
+    }
+
+    #[test]
+    fn followup_cancel_during_flush_is_not_lost() {
+        struct CancelWriter<'a>(&'a CancelToken);
+        impl Write for CancelWriter<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.cancel(CancelReason::User);
+                Ok(())
+            }
+        }
+        for lines in [0, 32, 4095, 4096, 4097] {
+            let token = CancelToken::new();
+            let text = "a\n".repeat(lines);
+            let err = sample_lines_cancel(
+                &mut std::io::Cursor::new(text),
+                &mut CancelWriter(&token),
+                None,
+                params(),
+                Some(&token),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        }
     }
 
     #[test]

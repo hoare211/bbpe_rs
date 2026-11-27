@@ -1,0 +1,193 @@
+# 质量门禁 CI 适配层（D01）。
+#
+# 设计原则：CI 不复制命令清单，只选择 `scripts/check.sh` 的检查组。
+# 本地与 CI 使用同一入口，避免两套门禁漂移。
+#
+# 状态说明：本文件是 GitHub Actions 适配配置；分支保护与必需检查仍需在
+# 托管平台实际配置并验证，不能由本文件的存在推导出来。
+
+name: quality
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: rust (core + python-extension)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: libpython（显式 python-extension 的绑定层测试需要）
+        run: sudo apt-get update && sudo apt-get install -y python3-dev
+      - name: check
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh rust
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-rust
+          path: target/check-reports
+          if-no-files-found: warn
+
+  rust-msrv:
+    name: rust MSRV (Cargo.toml rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: install declared MSRV for check.sh
+        # 从 Cargo.toml 读取唯一版本来源，避免 workflow 与包声明漂移。
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+      - name: check
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh rust-msrv
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-msrv
+          path: target/check-reports
+          if-no-files-found: warn
+
+  python-base:
+    name: python base (no inference stack)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-base
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install build/test deps
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0"
+      - name: build extension
+        # maturin develop 需要虚拟环境；mixed layout 会把 .so 放进 python/bbpe_tokenizer，
+        # 与 check.sh 的 PYTHONPATH=python 口径一致。
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: .venv/bin/maturin develop --release
+      - name: check
+        env:
+          BBPE_PYTHON: .venv/bin/python
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh python-base
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-python-base
+          path: target/check-reports
+          if-no-files-found: warn
+
+  inference-cpu:
+    name: inference (torch/transformers CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: inference
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install inference stack
+        # 缺依赖时本 job 必须失败，而不是被 importorskip 静默记为通过。
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0" \
+            "torch>=2.0.0" "transformers>=4.30.0"
+      - name: build extension
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: .venv/bin/maturin develop --release
+      - name: check
+        env:
+          BBPE_PYTHON: .venv/bin/python
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh inference-cpu
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-inference
+          path: target/check-reports
+          if-no-files-found: warn
+
+  artifacts:
+    name: wheel/sdist install smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install build deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.0,<2.0"
+      - name: check
+        env:
+          BBPE_PYTHON: python
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh artifacts
+      - name: upload artifacts and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-and-report
+          path: |
+            target/check-reports
+          if-no-files-found: warn
+
+  release-checks:
+    name: version + unified build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: check
+        env:
+          BBPE_PYTHON: python
+        run: BBPE_CHECK_LOG_DIR="$PWD/target/check-reports" scripts/check.sh release
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-release
+          path: target/check-reports
+          if-no-files-found: warn

@@ -1,6 +1,6 @@
 // 临时基准：拆分 encode 的耗时构成（预分词 vs BPE 合并）
 // 用法：cargo run --release --example phase_split -- <model.json> <text.txt>
-use bbpe_rs::pre_tokenizer::{DEFAULT_PATTERN, PreTokenizer};
+use bbpe_rs::pre_tokenizer::PreTokenizer;
 use bbpe_rs::tokenizer::BBPETokenizer;
 use std::io::Read;
 use std::time::Instant;
@@ -15,19 +15,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nbytes = text.len();
 
     let tok = BBPETokenizer::load(&model)?;
-    let pt = PreTokenizer::new(DEFAULT_PATTERN)?;
+    let pt = PreTokenizer::with_max_chunk_bytes(
+        &tok.state().pre_tokenizer_pattern,
+        tok.state().max_chunk_bytes,
+    )?;
+    if text.is_empty() {
+        return Err("输入文本为空".into());
+    }
 
     // 1) 仅预分词
     for _ in 0..2 {
         let t0 = Instant::now();
         let mut chunks = 0usize;
         let mut chunk_bytes = 0usize;
-        for line in text.lines() {
-            pt.tokenize_with_checked(line, |b, _| {
-                chunks += 1;
-                chunk_bytes += b.len();
-            })?;
-        }
+        pt.tokenize_with_checked(&text, |b, _| {
+            chunks += 1;
+            chunk_bytes += b.len();
+        })?;
         let dt = t0.elapsed().as_secs_f64();
         println!(
             "预分词: {dt:6.3}s  {:.2} MB/s | chunk {} | 平均 {:.1} B",
@@ -42,12 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use rustc_hash::FxHashMap;
         let mut seen: FxHashMap<&[u8], u64> = FxHashMap::default();
         let mut total = 0u64;
-        for line in text.lines() {
-            pt.tokenize_with_checked(line, |b, _| {
-                total += 1;
-                *seen.entry(b).or_insert(0) += 1;
-            })?;
-        }
+        pt.tokenize_with_checked(&text, |b, _| {
+            total += 1;
+            *seen.entry(b).or_insert(0) += 1;
+        })?;
         let uniq = seen.len() as u64;
         let mut counts: Vec<u64> = seen.values().copied().collect();
         counts.sort_unstable_by(|a, b| b.cmp(a));
@@ -88,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2) 完整编码
     for _ in 0..2 {
         let t0 = Instant::now();
-        let ids = tok.encode_ordinary(&text);
+        let ids = tok.encode_ordinary_checked(&text)?;
         let dt = t0.elapsed().as_secs_f64();
         println!(
             "完整 encode: {dt:6.3}s  {:.2} MB/s | tokens {}",

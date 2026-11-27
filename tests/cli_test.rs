@@ -68,6 +68,56 @@ fn read_lines(p: &Path) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn cut_rejects_source_aliases_without_changing_model() {
+    let dir = tmpdir("cut_aliases");
+    let corpus = write_corpus(&dir, 900);
+    let model = dir.join("model.json");
+    let trained = bbpe()
+        .args([
+            "train",
+            "--input",
+            corpus.to_str().unwrap(),
+            "--vocab",
+            "520",
+            "--output",
+            model.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(trained.status.success());
+    let original = std::fs::read(&model).unwrap();
+    let mut aliases = vec![model.clone(), dir.join(".").join("model.json")];
+    let hardlink = dir.join("hardlink.json");
+    std::fs::hard_link(&model, &hardlink).unwrap();
+    aliases.push(hardlink);
+    #[cfg(unix)]
+    {
+        let symlink = dir.join("symlink.json");
+        std::os::unix::fs::symlink(&model, &symlink).unwrap();
+        aliases.push(symlink);
+    }
+    for alias in aliases {
+        let out = bbpe()
+            .args([
+                "cut",
+                "--model",
+                model.to_str().unwrap(),
+                "--output",
+                alias.to_str().unwrap(),
+                "--vocab",
+                "300",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "不应允许覆盖源模型: {alias:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("拒绝覆盖源模型"));
+        assert_eq!(std::fs::read(&model).unwrap(), original);
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// ① 全量训练：不采样 ⟹ meta.sampling 必须缺省（"全量"要能一眼看出来）
 #[test]
 fn t1_full_training_writes_no_sampling_meta() {

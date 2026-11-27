@@ -109,13 +109,7 @@ pub fn peak_rss_gb() -> f64 {
         / 1_000_000.0
 }
 
-/// 可用内存（字节），读 /proc/meminfo 的 MemAvailable（Linux）
-/// R6-1 P3 补遗：可用内存读取的三层回退。
-///
-/// ① `/proc/meminfo` 的 `MemAvailable`，缺失时回退 `MemTotal`；
-/// ② 容器里 `/proc/meminfo` 显示的是**宿主机**内存，必须再取 cgroup 限额
-///    （v2 `memory.max` / v1 `memory.limit_in_bytes`）并取两者较小值；
-/// ③ 全部读不到才返回 `None`，由调用方显式告警（不再静默跳过预检）。
+/// 宿主机可用内存（字节），优先读取 MemAvailable，旧内核回退 MemTotal。
 fn meminfo_bytes() -> Option<u64> {
     let parse_kb = |rest: &str| {
         rest.split_whitespace()
@@ -136,30 +130,34 @@ fn meminfo_bytes() -> Option<u64> {
     avail.or(total)
 }
 
-fn cgroup_limit_bytes() -> Option<u64> {
+fn cgroup_available_bytes_with(mut read: impl FnMut(&str) -> Option<String>) -> Option<u64> {
     const UNLIMITED_FLOOR: u64 = 1 << 60;
-    for path in [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    let mut available: Option<u64> = None;
+    for (limit_path, usage_path) in [
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
     ] {
-        let Ok(s) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let t = s.trim();
-        if t == "max" {
-            continue;
-        }
-        // v1 的 "unlimited" 是接近 2^63 的哨兵值，不能当真实上限
-        if let Ok(v) = t.parse::<u64>() {
-            if v < UNLIMITED_FLOOR {
-                return Some(v);
+        let remaining = (|| {
+            let limit = read(limit_path)?.trim().parse::<u64>().ok()?;
+            // v2 的 max 无法解析为数字；v1 的无限额哨兵接近 2^63。
+            if limit >= UNLIMITED_FLOOR {
+                return None;
             }
+            let used = read(usage_path)?.trim().parse::<u64>().ok()?;
+            Some(limit.saturating_sub(used))
+        })();
+        if let Some(remaining) = remaining {
+            available = Some(available.map_or(remaining, |old| old.min(remaining)));
         }
     }
-    None
+    available
 }
 
-/// 把「宿主机读数 / cgroup 限额」合成有效可用内存（**纯函数**，便于注入测试）。
+/// 把「宿主机读数 / cgroup 剩余额度」合成有效可用内存（纯函数）。
+/// 用量缺失或无有限限额时，cgroup 读数为 None，回退宿主机读数而非总限额。
 /// 容器场景必须取较小值，否则按宿主机内存判定会在 cgroup OOM 时误放行。
 pub fn effective_available_bytes(meminfo: Option<u64>, cgroup: Option<u64>) -> Option<u64> {
     match (meminfo, cgroup) {
@@ -171,7 +169,10 @@ pub fn effective_available_bytes(meminfo: Option<u64>, cgroup: Option<u64>) -> O
 }
 
 pub fn available_ram_bytes() -> Option<u64> {
-    effective_available_bytes(meminfo_bytes(), cgroup_limit_bytes())
+    effective_available_bytes(
+        meminfo_bytes(),
+        cgroup_available_bytes_with(|path| std::fs::read_to_string(path).ok()),
+    )
 }
 
 /// R4-1：OOM 预检判定（**纯函数**，阈值可注入）。
@@ -216,17 +217,55 @@ pub fn ensure_parent(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 判断两个路径是否指向同一个文件（R4-22：输入/输出别名防护）。
+/// 文件身份 `(dev, ino)`（Unix）。非 Unix 平台返回 `None`，退化为路径比较。
+#[cfg(unix)]
+fn file_identity(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// 判断两个路径是否指向同一个文件（R4-22 + 2026-11-20 评审 R04）。
 ///
-/// 先按规范化后的绝对路径比较；文件已存在时再用 `canonicalize`（解 symlink /
-/// `..` 等）兜底。任一 `canonicalize` 失败（如输出尚未创建）时退化为
-/// 规范化字符串比较 —— 目标是拦住"字面相同 / 同目录同文件名"的绝大多数误用，
-/// 不追求覆盖所有 symlink 形态。
+/// **两级判定**：
+/// 1. 两个路径都已存在 ⟹ 比较文件身份 `(dev, ino)`。这一级能识别
+///    **硬链接**（两个不同名字指向同一 inode）与符号链接，而路径比较完全看不出来。
+///    原实现只比路径，`ln corpus.jsonl out.jsonl` 之后 `--sample-out out.jsonl`
+///    仍会被放行，`File::create` 随即截断原始语料所在的 inode。
+/// 2. 任一不存在（例如输出尚未创建）⟹ 退化为规范化路径比较（`canonicalize`
+///    解 symlink / `..`，失败时用 `absolute`）。
+///
+/// 仍不覆盖的形态：输出不存在、且其父目录将在**检查之后**被换成指向输入的符号
+/// 链接（TOCTOU）。本函数的定位是"拦住绝大多数误用"，不是对抗并发攻击者；
+/// 落盘侧另有独占暂存 + rename 兜底。
 pub fn same_path(a: &str, b: &str) -> bool {
+    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        if let (Some(ia), Some(ib)) = (file_identity(&ma), file_identity(&mb)) {
+            return ia == ib;
+        }
+    }
     let norm = |p: &str| {
-        std::fs::canonicalize(p).unwrap_or_else(|_| {
-            std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p))
-        })
+        let absolute = std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
+        let mut resolved = std::path::PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => {
+                    resolved.push(other.as_os_str());
+                    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                        resolved = canonical;
+                    }
+                }
+            }
+        }
+        resolved
     };
     norm(a) == norm(b)
 }
@@ -298,6 +337,35 @@ pub fn flush<W: Write>(w: &mut W) -> std::io::Result<()> {
     w.flush()
 }
 
+/// 逐文件提交暂存输出（D02/D07）。
+///
+/// 每个文件都是「同目录独占暂存 + flush/fsync + rename」，单个文件的提交是
+/// 原子的；多个文件之间**不是**联合事务：第 N 个 rename 失败时，前 N-1 个
+/// 已生效。错误信息明确给出部分提交状态，剩余暂存文件由调用方的 RAII 守卫
+/// 清理。恢复方式：重新运行采样，并成对重跑训练，不要把新旧采样文件混用。
+///
+/// 抽到 `util` 是因为 CLI 的 `train`（内建采样）与 `sample`（独立采样）都必须
+/// 遵守同一提交语义；此前两处各自实现会导致边界再次分叉。
+pub fn commit_staged_outputs(
+    outputs: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> CliResult {
+    for (idx, (target, staging)) in outputs.iter().enumerate() {
+        if let Err(e) = std::fs::rename(staging, target) {
+            return Err(format!(
+                "提交采样输出失败（{}: {}）；已提交 {}/{} 个文件，其余暂存文件将清理。\
+                 部分提交的新旧采样文件不要混用：请重新运行采样，并成对重跑训练",
+                target.display(),
+                e,
+                idx,
+                outputs.len()
+            )
+            .into());
+        }
+    }
+    outputs.clear();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +381,53 @@ mod tests {
         assert_eq!(effective_available_bytes(Some(30), Some(40)), Some(30));
         // 本机实际读数必须可用（三层回退至少命中一层）
         assert!(available_ram_bytes().is_some());
+    }
+
+    #[test]
+    fn cgroup_remaining_memory_v1_v2() {
+        let gib = 1u64 << 30;
+        for (limit_path, usage_path) in [
+            ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+            (
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            ),
+        ] {
+            for (limit, usage, expected) in [
+                (
+                    (8 * gib).to_string(),
+                    Some((6 * gib).to_string()),
+                    Some(2 * gib),
+                ),
+                ("8".into(), Some("8".into()), Some(0)),
+                ("8".into(), Some("9".into()), Some(0)),
+                ("8".into(), None, None),
+                ("8".into(), Some("invalid".into()), None),
+                ("max".into(), Some("1".into()), None),
+                (u64::MAX.to_string(), Some("1".into()), None),
+            ] {
+                let remaining = cgroup_available_bytes_with(|path| {
+                    if path == limit_path {
+                        Some(format!("{limit}\n"))
+                    } else if path == usage_path {
+                        usage.clone()
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!(remaining, expected);
+                assert_eq!(
+                    effective_available_bytes(Some(64 * gib), remaining),
+                    Some(expected.unwrap_or(64 * gib))
+                );
+                if expected == Some(2 * gib) {
+                    assert_eq!(effective_available_bytes(Some(gib), remaining), Some(gib));
+                    assert!(exceeds_memory_budget(gib, remaining));
+                    assert!(!exceeds_memory_budget(gib, Some(64 * gib)));
+                }
+            }
+        }
+        assert_eq!(cgroup_available_bytes_with(|_| None), None);
     }
 
     #[test]
@@ -370,5 +485,65 @@ mod tests {
         assert!(exceeds_memory_budget(train, Some(9_000_000)));
         // 空语料 ⟹ 永不拦
         assert!(!exceeds_memory_budget(0, Some(0)));
+    }
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bbpe_commit_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn d02_commits_all_targets_and_clears_staging() {
+        let dir = unique_dir("ok");
+        let t1 = dir.join("sample.jsonl");
+        let t2 = dir.join("held.jsonl");
+        let s1 = dir.join(".bbpe.part.a");
+        let s2 = dir.join(".bbpe.part.b");
+        std::fs::write(&s1, b"one").unwrap();
+        std::fs::write(&s2, b"two").unwrap();
+        let mut outputs = vec![(t1.clone(), s1.clone()), (t2.clone(), s2.clone())];
+
+        commit_staged_outputs(&mut outputs).unwrap();
+
+        assert_eq!(std::fs::read(&t1).unwrap(), b"one");
+        assert_eq!(std::fs::read(&t2).unwrap(), b"two");
+        assert!(!s1.exists() && !s2.exists(), "提交后不得残留暂存文件");
+        assert!(outputs.is_empty(), "成功提交后待提交列表必须清空");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn d02_partial_commit_is_reported_and_first_target_survives() {
+        let dir = unique_dir("partial");
+        let t1 = dir.join("sample.jsonl");
+        let t2 = dir.join("blocked");
+        let s1 = dir.join(".bbpe.part.a");
+        let s2 = dir.join(".bbpe.part.b");
+        // 目标是非空目录：rename 文件到它会失败（模拟第二个提交失败）
+        std::fs::create_dir_all(&t2).unwrap();
+        std::fs::write(t2.join("child"), b"x").unwrap();
+        std::fs::write(&s1, b"one").unwrap();
+        std::fs::write(&s2, b"two").unwrap();
+        let mut outputs = vec![(t1.clone(), s1), (t2, s2.clone())];
+
+        let err = commit_staged_outputs(&mut outputs).unwrap_err().to_string();
+
+        assert!(err.contains("已提交 1/2"), "必须报告部分提交：{err}");
+        assert!(err.contains("不要混用"), "必须给出恢复提示：{err}");
+        assert_eq!(
+            std::fs::read(&t1).unwrap(),
+            b"one",
+            "第一个文件已提交是既定边界"
+        );
+        assert!(s2.exists(), "失败的暂存文件留给 RAII 守卫清理");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

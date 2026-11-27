@@ -124,12 +124,10 @@ class _SigintBase(unittest.TestCase):
         small.write_text((LINE + "\n") * 2000, encoding="utf-8")
 
         env = os.environ.copy()
-        # 仅当 python/ 内已有编译扩展时才注入源码目录（见 test_boundary_fixes.py 同款说明）
-        pkg = Path(__file__).resolve().parents[1] / "python" / "bbpe_tokenizer"
-        if list(pkg.glob("bbpe_rs*.so")) or list(pkg.glob("bbpe_rs*.pyd")):
-            env["PYTHONPATH"] = os.pathsep.join(
-                part for part in (str(pkg.parent), env.get("PYTHONPATH", "")) if part
-            )
+        src = str(Path(__file__).resolve().parents[1] / "python")
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (src, env.get("PYTHONPATH", "")) if part
+        )
 
         proc = subprocess.Popen(
             [

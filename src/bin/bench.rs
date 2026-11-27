@@ -5,7 +5,7 @@
 //
 // 用法:
 //   cargo run --release --bin bench -- [corpus] [vocab] [min_freq]
-//   默认: data/corpus.jsonl 2256 2
+//   默认: data/pretrain_t2t_mini_tail_100k.jsonl 2256 2
 //
 // 跨提交对比示例:
 //   git checkout <commitA> && cargo run --release --bin bench -- > bench_A.json
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let corpus = args
         .get(1)
         .cloned()
-        .unwrap_or_else(|| "data/corpus.jsonl".to_string());
+        .unwrap_or_else(|| "data/pretrain_t2t_mini_tail_100k.jsonl".to_string());
     let vocab: usize = parse_positional(&args, 2, "vocab", 2256)?;
     let min_freq: u32 = parse_positional(&args, 3, "min_freq", 2)?;
 
@@ -80,16 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rss_after = peak_rss_kb();
 
     // 质量度量：压缩率 (token/char, 越低压缩越好)
-    std::fs::create_dir_all("output")?;
-    let model_path = "output/bench_model.json";
-    trainer.save(model_path)?;
-    let tokenizer = BBPETokenizer::load(model_path)?;
+    let tokenizer = BBPETokenizer::from_state(trainer.state.clone())?;
     let test_text = "人工智能是计算机科学的一个分支，Python 是一种高级编程语言。\
                      Machine learning models learn from large amounts of data.\
                      自然语言处理让计算机能够理解人类语言。";
     let ids = tokenizer.encode_ordinary(test_text);
     let compression = ids.len() as f64 / test_text.len() as f64;
-    let _ = std::fs::remove_file(model_path);
 
     // 结构化输出 (JSON)，便于跨提交 diff 对比
     let result = serde_json::json!({

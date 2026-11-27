@@ -1,5 +1,10 @@
 use thiserror::Error;
 
+/// Rust API 的结构化错误。
+///
+/// 此枚举目前未标记为 `#[non_exhaustive]`；新增变体会影响下游穷举匹配的源码兼容性。
+/// 仅需处理特定错误的调用方建议保留兜底分支，并传播其他错误，避免吞掉真实失败。
+/// 升级到包含 `SaveCancelled` 的版本时，现有穷举匹配需补充该变体。
 #[derive(Error, Debug)]
 pub enum BbpeError {
     #[allow(dead_code)]
@@ -25,7 +30,7 @@ pub enum BbpeError {
     #[error("模型文件格式损坏: {0}")]
     InvalidModelFormat(String),
 
-    // ---------- 模型契约 v1（docs/v2输入输出标准规范技术方案.md §7）----------
+    // ---------- 模型契约 v1 ----------
     #[error("模型 format_version={0} 高于本程序支持的 {1}，请升级 bbpe_rs")]
     UnsupportedFormatVersion(u32, u32),
 
@@ -74,6 +79,15 @@ pub enum BbpeError {
         merges_done: usize,
         reason: crate::cancel::CancelReason,
     },
+
+    // ---------- 推理侧取消（与训练 `Cancelled` 分开）----------
+    // 训练取消要带 merge 进度、参与模型落盘裁决；推理是纯函数，取消只表示
+    // “本次结果作废”，不含任何可保存状态，两者语义不能混用。
+    #[error("推理已取消（{0}）")]
+    InferenceCancelled(crate::cancel::CancelReason),
+
+    #[error("模型保存已取消（{0}，尚未提交）")]
+    SaveCancelled(crate::cancel::CancelReason),
 
     // ---------- R6-1 P3：OOM 预检在 worker 内失败时把诊断信息带回主线程 ----------
     #[error("{0}")]

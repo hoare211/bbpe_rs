@@ -80,6 +80,57 @@ impl CorpusStats {
     }
 }
 
+/// Parse JSON Pointer tokens, retaining empty object keys and decoding RFC 6901 escapes.
+/// Paths without a leading slash remain supported for compatibility.
+pub fn parse_dynamic_path(path: &str) -> Result<Vec<String>, String> {
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    path.strip_prefix('/')
+        .unwrap_or(path)
+        .split('/')
+        .map(|token| {
+            let mut decoded = String::new();
+            let mut chars = token.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '~' {
+                    decoded.push(match chars.next() {
+                        Some('0') => '~',
+                        Some('1') => '/',
+                        _ => return Err(format!("invalid JSON Pointer escape in {path:?}")),
+                    });
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            Ok(decoded)
+        })
+        .collect()
+}
+
+fn dynamic_value<'a>(slice: &'a [u8], tokens: &[String]) -> Option<sonic_rs::LazyValue<'a>> {
+    let mut path: Vec<sonic_rs::PointerNode> = Vec::with_capacity(tokens.len());
+    let mut value = sonic_rs::get_from_slice(slice, &path).ok()?;
+    for token in tokens {
+        let node = if value.is_array() {
+            if token.is_empty()
+                || (token.len() > 1 && token.starts_with('0'))
+                || !token.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            sonic_rs::PointerNode::from(token.parse::<usize>().ok()?)
+        } else if value.is_object() {
+            sonic_rs::PointerNode::from(token.as_str())
+        } else {
+            return None;
+        };
+        path.push(node);
+        value = sonic_rs::get_from_slice(slice, &path).ok()?;
+    }
+    Some(value)
+}
+
 type SharedStats = Option<Arc<CorpusStats>>;
 
 #[inline]
@@ -444,9 +495,7 @@ impl CorpusReader {
 
                                 let produced_before = string_buffer.len();
                                 for (pointers, ty) in &rules {
-                                    let ptrs: Vec<&str> =
-                                        pointers.iter().map(|s| s.as_str()).collect();
-                                    let lazy_val = sonic_rs::get_from_slice(slice, ptrs.as_slice());
+                                    let lazy_val = dynamic_value(slice, pointers).ok_or(());
 
                                     // 【精髓复现】：长长的动态判断逻辑！
                                     // 无论用户的数据长什么样，我们全能给它榨出来转成字符串喂给 Tokenizer！
@@ -537,5 +586,68 @@ impl CorpusReader {
                 Ok(Box::new(iter))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r24_dynamic_pointer_arrays_numeric_keys_and_escapes() {
+        let json = br#"{"messages":[[{"content":"abc"}]],"0":"numeric","a/b":{"~key":{"":"empty"}},"":"blank"}"#;
+        for (path, expected) in [
+            ("/messages/0/0/content", "abc"),
+            ("/0", "numeric"),
+            ("/a~1b/~0key/", "empty"),
+            ("/", "blank"),
+        ] {
+            let tokens = parse_dynamic_path(path).unwrap();
+            assert_eq!(
+                dynamic_value(json, &tokens).unwrap().as_str(),
+                Some(expected)
+            );
+        }
+        for path in [
+            "/messages/01",
+            "/messages/-",
+            "/messages/999",
+            "/messages/-1",
+        ] {
+            assert!(dynamic_value(json, &parse_dynamic_path(path).unwrap()).is_none());
+        }
+        assert!(parse_dynamic_path("/bad~2").is_err());
+        assert!(parse_dynamic_path("/bad~").is_err());
+        assert!(parse_dynamic_path("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn r24_dynamic_reader_preserves_rule_order_and_stats() {
+        let dir = crate::external::create_run_dir(std::env::temp_dir()).unwrap();
+        let path = dir.join("input.jsonl");
+        std::fs::write(
+            &path,
+            b"{\"messages\":[{\"content\":\"abc\"}],\"0\":\"def\"}\n{}\n",
+        )
+        .unwrap();
+        let reader = CorpusReader::JsonlDynamic {
+            filepath: path.to_string_lossy().into_owned(),
+            schema_rules: vec![
+                (
+                    parse_dynamic_path("/messages/0/content").unwrap(),
+                    "str".into(),
+                ),
+                (parse_dynamic_path("/0").unwrap(), "str".into()),
+            ],
+        };
+        let stats = Arc::new(CorpusStats::default());
+        let lines: Vec<_> = reader
+            .iter_lines_with_stats(stats.clone())
+            .unwrap()
+            .collect();
+        assert_eq!(lines, ["abc", "def"]);
+        assert_eq!(stats.snapshot().0, 2);
+        assert_eq!(stats.snapshot().2, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

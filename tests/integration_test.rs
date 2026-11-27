@@ -156,7 +156,7 @@ fn test_encode_paths_agree() {
         let (s, e) = full.offsets[i];
         let want = &text.as_bytes()[s..e];
         let got = tokenizer
-            .state
+            .state()
             .vocab
             .get(&id)
             .expect("token id 必须在词表中");

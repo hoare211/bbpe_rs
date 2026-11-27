@@ -1,6 +1,6 @@
 // tests/model_contract_test.rs
 //
-// 模型契约 v1 的验收测试（docs/v2输入输出标准规范技术方案.md §11）。
+// 模型契约 v1 的验收测试。
 //
 //   T-1 元信息往返         T-2 V1–V5 各一条违规模型必须报错（非静默）
 //   T-3 v0 旧格式迁移      T-4 format_version 不兼容

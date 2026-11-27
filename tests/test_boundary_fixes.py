@@ -18,11 +18,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bbpe_tokenizer import (
     BBPETrainer,
+    BBTokenizer,
     CancellationToken,
     TextFileReader,
+    TokenizerGlobalConfig,
     TrainerConfig,
     TrainingCancelled,
 )
@@ -47,7 +50,7 @@ else:
 
 
 def sample_files() -> set[str]:
-    return set(glob.glob(SAMPLE_GLOB))
+    return set(glob.glob(SAMPLE_GLOB)) | set(glob.glob("/tmp/.bbpe.part.*"))
 
 
 class TestSamplingInterruptible(unittest.TestCase):
@@ -62,13 +65,10 @@ class TestSamplingInterruptible(unittest.TestCase):
 
             before = sample_files()
             env = os.environ.copy()
-            # 只有 `maturin develop` 之后 python/ 里才有编译好的扩展；干净检出
-            # 时只继承环境（包由已安装的 wheel 提供），否则子进程 import 失败。
-            pkg = Path(__file__).resolve().parents[1] / "python" / "bbpe_tokenizer"
-            if list(pkg.glob("bbpe_rs*.so")) or list(pkg.glob("bbpe_rs*.pyd")):
-                env["PYTHONPATH"] = os.pathsep.join(
-                    p for p in (str(pkg.parent), env.get("PYTHONPATH", "")) if p
-                )
+            src = str(Path(__file__).resolve().parents[1] / "python")
+            env["PYTHONPATH"] = os.pathsep.join(
+                p for p in (src, env.get("PYTHONPATH", "")) if p
+            )
             proc = subprocess.Popen(
                 [sys.executable, "-c", CHILD_SIGINT_DURING_SAMPLING, str(corpus)],
                 stdout=subprocess.PIPE,
@@ -238,6 +238,97 @@ class TestHeldoutAndSampleOut(unittest.TestCase):
         # 校验失败不应留下任何采样文件
         self.assertFalse(good.exists())
         self.assertEqual(sample_files(), self.before)
+
+
+class TestCheckpointPublishFailures(unittest.TestCase):
+    """D02：checkpoint 逐文件发布的失败边界（模拟异常，不等同断电/介质故障）。
+
+    契约：两个文件分别原子替换；模型文件是提交点。提交前失败必须保持旧
+    checkpoint 逐字节不变；模型替换失败要回滚外部配置；回滚也失败时必须
+    同时报告主因与次生错误，并说明部分提交状态。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        corpus = self.root / "corpus.txt"
+        corpus.write_text(
+            "".join(f"{LINE} 序号{i}\n" for i in range(800)), encoding="utf-8"
+        )
+        trainer = BBPETrainer(TrainerConfig(300))
+        trainer.train(TextFileReader(str(corpus)))
+        model = self.root / "core.json"
+        trainer.save(str(model))
+
+        from bbpe_tokenizer import bbpe_rs
+
+        self.tok = BBTokenizer(
+            bbpe_rs.BBPETokenizer(str(model)), TokenizerGlobalConfig()
+        )
+        self.dir = self.root / "ckpt"
+        self.tok.config.model_max_length = 111
+        self.tok.save_pretrained(str(self.dir))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(self.dir.iterdir())}
+
+    def _staged(self) -> list[Path]:
+        return list(self.dir.glob(".bbpe-checkpoint-*"))
+
+    def test_staging_failure_leaves_previous_checkpoint_untouched(self):
+        before = self._files()
+        self.tok.config.model_max_length = 222
+        with mock.patch(
+            "bbpe_tokenizer.core.os.fsync",
+            side_effect=OSError("injected fsync failure"),
+        ):
+            with self.assertRaises(OSError):
+                self.tok.save_pretrained(str(self.dir))
+        self.assertEqual(self._files(), before, "写入阶段失败不得改动旧 checkpoint")
+        self.assertEqual(self._staged(), [], "暂存文件必须清理")
+
+    def test_model_publish_failure_rolls_back_external_config(self):
+        before = self._files()
+        self.tok.config.model_max_length = 333
+        real_replace = os.replace
+
+        def flaky(src, dst):
+            if str(dst).endswith("tokenizer.json"):
+                raise OSError("injected model publish failure")
+            return real_replace(src, dst)
+
+        with mock.patch("bbpe_tokenizer.core.os.replace", side_effect=flaky):
+            with self.assertRaises(OSError):
+                self.tok.save_pretrained(str(self.dir))
+
+        self.assertEqual(self._files(), before, "回滚后必须与提交前逐字节一致")
+        self.assertEqual(self._staged(), [], "暂存文件必须清理")
+
+    def test_rollback_failure_reports_both_causes(self):
+        self.tok.config.model_max_length = 444
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            if str(dst).endswith("tokenizer.json"):
+                raise OSError("injected model publish failure")
+            calls["n"] += 1
+            if calls["n"] >= 2:  # 第一次外部配置替换成功，回滚时再失败
+                raise OSError("injected rollback failure")
+            return real_replace(src, dst)
+
+        with mock.patch("bbpe_tokenizer.core.os.replace", side_effect=flaky):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.tok.save_pretrained(str(self.dir))
+
+        msg = str(ctx.exception)
+        self.assertIn("回滚失败", msg)
+        self.assertIn("部分提交", msg)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertEqual(self._staged(), [], "暂存文件必须清理")
 
 
 if __name__ == "__main__":

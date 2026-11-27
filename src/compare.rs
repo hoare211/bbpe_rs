@@ -221,6 +221,7 @@ mod tests {
             merges_fast: rustc_hash::FxHashMap::default(),
             special_tokens: HashMap::new(),
             pre_tokenizer_pattern: crate::pre_tokenizer::DEFAULT_PATTERN.to_string(),
+            max_chunk_bytes: crate::pre_tokenizer::DEFAULT_MAX_CHUNK_BYTES,
             meta: None,
             format: None,
             format_version: None,

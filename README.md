@@ -1,6 +1,6 @@
 # bbpe_rs
 
-[![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/ci.yml)
+[![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 A byte-level BPE tokenizer trainer and encoder written in Rust, with Python
@@ -34,7 +34,10 @@ validated for self-consistency on load.
   re-checks them and reports failures with a non-zero exit code.
 - **Python bindings** — training and long encodes release the GIL, support
   `Ctrl+C`, `CancellationToken` and `timeout`.
-- **No `unsafe`** in `src/`.
+- **TokenBuffer / DLPack** — consume large encoded outputs as a read-only
+  contiguous buffer or transfer ownership to a CPU tensor without a Python list.
+- **Rust core without `unsafe`** — FFI-specific `unsafe` is isolated in the
+  Python binding layer.
 
 ## Quick start
 
@@ -114,6 +117,16 @@ print(ids, tok.decode(ids))
 pip install "bbpe_tokenizer[logits]"
 ```
 
+For large outputs, avoid materializing a Python `list[int]`:
+
+```python
+buf = tok.encode_ordinary_parallel_buffer(text, num_threads=8)
+view = memoryview(buf)  # read-only, contiguous int32
+```
+
+`encode_ordinary_dlpack(text)` provides a one-shot CPU int32 handoff for
+`torch.from_dlpack(...)`. NumPy is optional: `pip install "bbpe_tokenizer[numpy]"`.
+
 ## Performance
 
 Indicative numbers from a single 43 GB RAM machine with an SSD, Chinese
@@ -150,6 +163,7 @@ python/         Python package (thin wrapper over the Rust extension)
 tests/          Rust integration tests and pytest suites
 bench/          large-corpus preparation and encoding benchmarks
 examples/       small Rust probes
+scripts/        shared quality gates and release tooling
 docs/           usage manual (Chinese)
 ```
 

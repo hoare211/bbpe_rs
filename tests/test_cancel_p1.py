@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -90,6 +93,71 @@ class TestP1Binding(unittest.TestCase):
         trainer.train(TextFileReader(str(self.corpus)))
         trainer.wait_cleanup()
         self.assertTrue(trainer.is_trained())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "需要 POSIX FIFO")
+    def test_cleanup_releases_gil_and_serializes_waiters(self):
+        code = r'''
+import os, sys, tempfile, threading, time
+from bbpe_tokenizer import BBPETrainer, TextFileReader, TrainerConfig, TrainingCancelled
+
+with tempfile.TemporaryDirectory() as root:
+    fifo = os.path.join(root, "blocked-corpus")
+    os.mkfifo(fifo)
+    trainer = BBPETrainer(TrainerConfig(320))
+    reader = TextFileReader(fifo)
+    try:
+        trainer.train(reader, sample_rate=1.0, timeout=0.01, oom_precheck=False)
+    except TrainingCancelled:
+        pass
+    else:
+        raise AssertionError("训练应在 FIFO 等待中取消")
+
+    entered = [threading.Event(), threading.Event()]
+    done = [threading.Event(), threading.Event()]
+    errors = []
+    def wait(index):
+        entered[index].set()
+        try:
+            if index == 0 and sys.argv[1] == "train":
+                try:
+                    trainer.train(reader, oom_precheck=False)
+                except RuntimeError:
+                    pass  # 取消后的状态已丢弃，必须先 reset。
+                else:
+                    raise AssertionError("取消后不能直接重训")
+            else:
+                getattr(trainer, sys.argv[1] if index == 0 else "wait_cleanup")()
+        except BaseException as exc:
+            errors.append(repr(exc))
+        finally:
+            done[index].set()
+
+    threads = [threading.Thread(target=wait, args=(i,), daemon=True) for i in range(2)]
+    for i, thread in enumerate(threads):
+        thread.start()
+        assert entered[i].wait(2)
+        time.sleep(0.05)
+        assert not done[i].is_set(), "回压不能在 worker 退出前返回"
+    # 仅解除 open 并送 EOF；取消检查可能在打开后立即关闭读端。
+    with open(fifo, "w"):
+        pass
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive(), "清理锁或 GIL 死锁"
+    assert not errors, errors
+    trainer.reset()
+    print("CLEANUP_OK", flush=True)
+'''
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        for entry in ("wait_cleanup", "reset", "train"):
+            with self.subTest(entry=entry):
+                proc = subprocess.run(
+                    [sys.executable, "-c", code, entry],
+                    capture_output=True, text=True, env=env, timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("CLEANUP_OK", proc.stdout)
 
     def test_save_works_after_normal_training(self):
         trainer = BBPETrainer(TrainerConfig(320))

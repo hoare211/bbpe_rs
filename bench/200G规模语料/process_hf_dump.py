@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""process_hf_dump.py — HF 原始分片 → 训练用 jsonl（对应《数据下载与预处理.md》§5.4）。
+"""process_hf_dump.py — HF 原始分片 → 训练用 jsonl。
 
 输入（可混放，也可给目录递归扫描）：
   *.parquet      fineweb-edu / finewiki / wudao（pyarrow 流式 iter_batches，不吃内存）
@@ -30,6 +30,8 @@ import argparse
 import gzip
 import json
 import sys
+import os
+import tempfile
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -139,7 +141,7 @@ def process_one(task: dict) -> dict:
             written += 1
             out.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
 
-    return {"name": fp.name, "written": written, "bytes": nbytes,
+    return {"name": str(fp.resolve()), "written": written, "bytes": nbytes,
             "stats": dict(stats), "chars": dict(chars)}
 
 
@@ -164,14 +166,25 @@ def main() -> int:
         if src.is_dir()
         else [src]
     )
-    if args.limit_files:
-        files = files[: args.limit_files]
     if not files:
         print(f"❌ 没有可处理的文件（parquet/jsonl/gz）：{src}", file=sys.stderr)
         return 1
 
     out_path = Path(args.output)
+    report_path = Path(args.report) if args.report else None
+    targets = [out_path] + ([report_path] if report_path else [])
+    def same_file(a, b):
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+    if report_path and same_file(out_path, report_path):
+        ap.error("output 和 report 不能指向同一文件")
+    if any(same_file(fp, target) for fp in files for target in targets):
+        ap.error("输出/report 与源文件别名冲突；请移出输入目录或选择新路径")
+    if args.limit_files:
+        files = files[: args.limit_files]
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    staging = tempfile.TemporaryDirectory(prefix=".bbpe-process-", dir=out_path.parent)
+    final_output = out_path
+    out_path = Path(staging.name) / "corpus"
 
     stats = Counter()
     char_classes = Counter()
@@ -200,12 +213,12 @@ def main() -> int:
         print(f"  并行 {workers} 进程 / {len(files)} 个文件", flush=True)
         parts: dict[str, Path] = {}
         for i, fp in enumerate(files):
-            parts[fp.name] = out_path.with_name(f".{out_path.name}.part{i}")
+            parts[str(fp.resolve())] = out_path.with_name(f".{out_path.name}.part{i}")
         try:
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 futs = {
                     pool.submit(process_one,
-                                {**base_task, "file": str(fp), "dest": str(parts[fp.name])}): fp
+                                {**base_task, "file": str(fp), "dest": str(parts[str(fp.resolve())])}): fp
                     for fp in files
                 }
                 done = 0
@@ -218,7 +231,7 @@ def main() -> int:
             print(f"  拼接 {len(files)} 个 part …", flush=True)
             with out_path.open("wb") as out:
                 for fp in files:
-                    part = parts[fp.name]
+                    part = parts[str(fp.resolve())]
                     if part.exists():
                         with part.open("rb") as f:
                             while True:
@@ -252,10 +265,6 @@ def main() -> int:
         "char_class_ratio": {k: round(v / total_chars, 6) for k, v in char_classes.items()},
         "per_file": per_file,
     }
-    if args.report:
-        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.report).write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("== process_hf_dump 完成 ==")
     print(f"  输出: {out_path} | 行数 {written} | 字节 {total_bytes/1e9:.2f} GB")
@@ -279,6 +288,14 @@ def main() -> int:
                 file=sys.stderr,
             )
         return 1
+    if report_path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".bbpe-report-", dir=report_path.parent) as report_dir:
+            staged_report = Path(report_dir) / "report"
+            staged_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(staged_report, report_path)
+    os.replace(out_path, final_output)
+    staging.cleanup()
     return 0
 
 

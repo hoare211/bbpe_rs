@@ -82,17 +82,11 @@ def sample_files() -> set[str]:
 
 
 def _env() -> dict[str, str]:
-    """子进程环境：仅当 python/ 内已有编译扩展时才注入源码目录。
-
-    干净检出的 python/ 只有纯 Python 源码，扩展由 `maturin develop` 或安装
-    wheel 提供；无条件注入会让子进程 import 失败（找不到 bbpe_rs）。
-    """
     env = os.environ.copy()
-    pkg = Path(__file__).resolve().parents[1] / "python" / "bbpe_tokenizer"
-    if list(pkg.glob("bbpe_rs*.so")) or list(pkg.glob("bbpe_rs*.pyd")):
-        env["PYTHONPATH"] = os.pathsep.join(
-            p for p in (str(pkg.parent), env.get("PYTHONPATH", "")) if p
-        )
+    src = str(Path(__file__).resolve().parents[1] / "python")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (src, env.get("PYTHONPATH", "")) if p
+    )
     return env
 
 

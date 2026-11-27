@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Read-only `TokenBuffer` encoding APIs with `memoryview` and NumPy support.
+- One-shot CPU int32 DLPack handoff through `DLPackTokens`.
+- Cooperative inference executor with cancellation, fork initialization and
+  bounded thread-pool reuse.
+- Shared quality gates, version checks, wheel/sdist install smoke tests and
+  unified build verification.
+- Expanded regression coverage for cancellation, model export, decode safety,
+  benchmark tooling and release policy.
+
+### Fixed
+
+- Atomic model export cancellation and final sweep export responsiveness.
+- Negative decode IDs and oversized heuristic decode table allocation.
+- Corpus input/output alias rejection and staged sample/held-out commits.
+- Checkpoint rollback error reporting and inference cancellation boundaries.
+
 ## [0.1.0] - 2026-11-10
 
 First public release.

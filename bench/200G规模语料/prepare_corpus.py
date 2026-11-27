@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -128,7 +129,17 @@ def main() -> int:
         return 1
 
     out_path = Path(args.output)
+    report_path = Path(args.report) if args.report else None
+    targets = [out_path] + ([report_path] if report_path else [])
+    def same_file(a, b):
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+    if report_path and same_file(out_path, report_path):
+        ap.error("output 和 report 不能指向同一文件")
+    if any(same_file(fp, target) for fp in files for target in targets):
+        ap.error("输出/report 与源文件别名冲突；请移出输入目录或选择新路径")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    staging = tempfile.TemporaryDirectory(prefix=".bbpe-prepare-", dir=out_path.parent)
+    staged_output = Path(staging.name) / "corpus"
 
     stats = Counter()
     char_classes = Counter()
@@ -136,7 +147,7 @@ def main() -> int:
     written = 0
     per_source = {}
 
-    with out_path.open("w", encoding="utf-8") as out:
+    with staged_output.open("w", encoding="utf-8") as out:
         for fp in files:
             f_lines = 0
             for tag, payload in iter_source_lines(fp):
@@ -188,11 +199,6 @@ def main() -> int:
         "char_class_ratio": {k: round(v / total_chars, 6) for k, v in char_classes.items()},
         "per_source_lines": per_source,
     }
-    if args.report:
-        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.report).write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
 
     print("== prepare_corpus 完成 ==")
     print(f"  输出: {out_path} [{args.format}]")
@@ -221,6 +227,14 @@ def main() -> int:
             print("   全部源文件均读取失败：检查编码（只接受严格 UTF-8）与路径权限。",
                   file=sys.stderr)
         return 1
+    if report_path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".bbpe-report-", dir=report_path.parent) as report_dir:
+            staged_report = Path(report_dir) / "report"
+            staged_report.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(staged_report, report_path)
+    os.replace(staged_output, out_path)
+    staging.cleanup()
     return 0
 
 

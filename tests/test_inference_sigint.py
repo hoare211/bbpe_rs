@@ -54,12 +54,10 @@ class TestInferenceSigint(unittest.TestCase):
 
     def test_long_text_encoding_interruptible(self):
         env = os.environ.copy()
-        # 仅当 python/ 内已有编译扩展时才注入源码目录（见 test_boundary_fixes.py 同款说明）
-        pkg = Path(__file__).resolve().parents[1] / "python" / "bbpe_tokenizer"
-        if list(pkg.glob("bbpe_rs*.so")) or list(pkg.glob("bbpe_rs*.pyd")):
-            env["PYTHONPATH"] = os.pathsep.join(
-                p for p in (str(pkg.parent), env.get("PYTHONPATH", "")) if p
-            )
+        src = str(Path(__file__).resolve().parents[1] / "python")
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (src, env.get("PYTHONPATH", "")) if p
+        )
         proc = subprocess.Popen(
             [sys.executable, "-c", CHILD, self.model],
             stdout=subprocess.PIPE,

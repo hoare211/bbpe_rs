@@ -20,12 +20,17 @@ class UTF8StrictLogitsProcessor(LogitsProcessor):
     **前导字节级**（非法前导不开启悬空 + 悬空必须补齐），而非序列级
     完整 UTF-8 合法性。为兼容已有 API 保留原名；所有文档声明均按此口径。
     """
+
     def __init__(self, tokenizer: BBTokenizer, batch_size: int = 1, device: str = "cuda"):
         # 直接拿到 Rust 底层的引用
         self.tokenizer = tokenizer._core
         # m18：原先 `pending_bytes` 按构造时的 batch_size 一次性定长，而 __call__
         # 用的是**实际** batch（`input_ids.shape[0]`）。动态 batch 一旦大于初值
         # 就会 IndexError 崩溃。这里只作为初始容量，__call__ 会按需扩容。
+        #
+        # R11（2026-11-20 评审）：本列表**不再是状态来源**，只是每步的诊断快照。
+        # 状态一律由真实序列前缀（`_pending_after`）重算 —— beam search 会重排 /
+        # 复制父序列，按行号缓存的旧状态会张冠李戴。
         self.pending_bytes = [0] * max(1, batch_size)
 
         # 【性能核弹】：初始化时将 4 个合法状态数组全部推入 GPU 显存
@@ -41,6 +46,27 @@ class UTF8StrictLogitsProcessor(LogitsProcessor):
         # m18：状态机被强行突破的次数。正常掩码生效时应恒为 0；
         # 若持续增长，说明有别的 LogitsProcessor 绕过了本掩码，需排查。
         self.violations = 0
+        self._violation_prefixes = set()
+        self._valid_ids = {
+            i: set(self.tokenizer.get_valid_continuations(i)) for i in range(4)
+        }
+
+    def _pending_after(self, ids) -> int:
+        """从完整前缀恢复状态；合法 bridge 链不依赖有限窗口内存在边界。"""
+        pending = 0
+        for k, token in enumerate(ids):
+            provides, hangs = self.tokenizer.get_utf8_token_props(token)
+            if token not in self._valid_ids[pending]:
+                prefix = tuple(ids[:k + 1])
+                if prefix not in self._violation_prefixes:
+                    self._violation_prefixes.add(prefix)
+                    self.violations += 1
+                pending = hangs
+            elif provides == pending:
+                pending = hangs
+            else:
+                pending -= provides
+        return pending
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         batch_size = input_ids.shape[0]
@@ -48,33 +74,14 @@ class UTF8StrictLogitsProcessor(LogitsProcessor):
         if len(self.pending_bytes) < batch_size:
             self.pending_bytes.extend([0] * (batch_size - len(self.pending_bytes)))
 
+        tail = input_ids.tolist()
+
         for i in range(batch_size):
-            last_token = input_ids[i, -1].item()
-
-            # 1. 极速状态转移 (O(1) 查询 Rust 提供的信息)
-            provides, hangs = self.tokenizer.get_utf8_token_props(last_token)
-
-            # 状态机转移。三分支与 Rust 侧 is_valid_for_pending 的判定一致：
-            #   provides == pending  ⟹ 恰好补齐前序悬空，转入本 token 自身的 hangs
-            #   provides <  pending  ⟹ 只补齐了一部分，剩余待补 = pending - provides
-            #   provides >  pending  ⟹ 非法状态（掩码本应拦住），只能硬重置
-            if provides == self.pending_bytes[i]:
-                self.pending_bytes[i] = hangs
-            elif provides < self.pending_bytes[i]:
-                # 边界保护：防止被其他处理器干扰时跌入负数
-                self.pending_bytes[i] = max(0, self.pending_bytes[i] - provides)
-            else:
-                # m18：强行突破状态机的生成（如幻觉 / 其他处理器绕过了掩码）。
-                # 这里属于**不可恢复的非法状态**：多出的 provides - pending 个延续
-                # 字节无处安放，只能丢弃并重置为本 token 自身的悬空数。
-                # 此前该分支没有任何标记，静默吞掉了异常；现在至少留下计数，
-                # 便于判断"掩码是否真的生效"。
-                self.pending_bytes[i] = hangs
-                self.violations += 1
+            # 1. 由真实前缀重算状态（R11：不再依赖"上一轮同一行号"）
+            current_pending = self._pending_after(tail[i])
+            self.pending_bytes[i] = current_pending  # 诊断快照
 
             # 2. 物理阉割非法预测 (GPU 张量内极速替换)
-            current_pending = self.pending_bytes[i]
-
             mask = torch.ones_like(scores[i], dtype=torch.bool)
 
             # 拿到合法 ID 的索引，将这些位置设为 False (放行)

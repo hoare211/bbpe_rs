@@ -11,11 +11,14 @@ import json
 from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
 from transformers import PreTrainedTokenizerFast
 
-DATA_PATH = 'data/train.jsonl'
-# 默认输出目录必须与 run_pipeline.py **分开**。两个脚本都写 `tokenizer.json`，
-# 但格式互不兼容（本项目 v1 契约 JSON vs HF tokenizers JSON）：先后运行会互相
-# 覆盖，且后跑的脚本可能读到前一个的产物而报出莫名其妙的错。
-TOKENIZER_DIR = './tokenizer_output_hf/'
+# DATA_PATH = 'data/sft_t2t_mini.jsonl'
+DATA_PATH = 'data/pretrain_t2t_mini.jsonl'
+# DATA_PATH = 'data/pretrain_t2t.jsonl'
+# R4-28：默认输出目录必须与 run_pipeline.py **分开**。两个脚本都写
+# `tokenizer.json`，但格式互不兼容（本项目 v1 契约 JSON vs HF tokenizers JSON）：
+# 先后运行会互相覆盖，且后跑的脚本可能读到前一个的产物而报出莫名其妙的错。
+# 这里固定为 hf 专用目录；实验需要换位置时改这一行即可。
+TOKENIZER_DIR = './model_learn_tokenizer_hf/'
 VOCAB_SIZE = 6400
 SPECIAL_TOKENS_NUM = 36
 
@@ -47,11 +50,18 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
 
     # 算出基准词表结束的位置 (与原逻辑一致：保留位给特殊字符续接)
     base_vocab_size = vocab_size - len(all_special_tokens)
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    if base_vocab_size < len(alphabet):
+        raise ValueError(
+            f"vocab_size 至少需要 {len(alphabet) + len(all_special_tokens)} "
+            "（完整字节 alphabet + special tokens）"
+        )
 
     # 2. 声明算法训练目标
     trainer = trainers.BpeTrainer(
         vocab_size=base_vocab_size,
         min_frequency=50,
+        initial_alphabet=alphabet,
         special_tokens=[] # 暂不填入特殊字符，等训练完再添加到尾部，以实现原逻辑中的 ID 完美续接
     )
 
@@ -77,7 +87,7 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
                     skipped["bad_json"] += 1
                     continue
                 # 假设你的原始数据里文本保存在 'text' 字段，如果不是请修改
-                text = data.get('text')
+                text = data.get('text') if isinstance(data, dict) else None
                 if not isinstance(text, str) or not text.strip():
                     skipped["no_text"] += 1
                     continue

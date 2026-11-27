@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dl_watchdog.sh — 200GB 语料下载链的定时看护（对应《数据下载与预处理.md》§5.3）
+# dl_watchdog.sh — 200GB 语料下载链的定时看护。
 #
 # 每 INTERVAL 秒做一次巡检，动作分三种：
 #   1. 链日志出现 "ALL DONE" ⟹ 退出；
@@ -8,10 +8,10 @@
 #
 # 用法：
 #   nohup setsid bash bench/200G规模语料/dl_watchdog.sh >/dev/null 2>&1 &
-#   tail -f /data-hdd/home2/hoare/bbpe_rs_bench/output/dl_watchdog.log
+#   tail -f "$HOME/bbpe_rs_bench/output/dl_watchdog.log"
 set -uo pipefail
 
-BASE="${BASE:-/data-hdd/home2/hoare/bbpe_rs_bench}"
+BASE="${BASE:-$HOME/bbpe_rs_bench}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PY="$ROOT/.venv-bench/bin/python"
 DL="$ROOT/bench/200G规模语料/download_corpus.py"
@@ -47,7 +47,7 @@ start_chain() {
   # 限速热更新文件：运行中 echo <新速率MiB/s> > 它即可变速，不用重启
   [ -f "$OUT/.rate_mb" ] || echo "$RATE" > "$OUT/.rate_mb"
   setsid bash -c "
-set -u
+set -euo pipefail
 dl() {
   local r pids=() k rc
   echo \"=== \$(date +%F_%T) START \$3 (target \$4GB x $SHARDS 流) ===\" >> \"$CHAIN_LOG\"
@@ -60,9 +60,12 @@ dl() {
         >> \"$OUT/dl_\$3.shard\$k.log\" 2>&1 &
     pids+=(\$!)
   done
-  wait \"\${pids[@]}\"
-  rc=\$?   # 必须先存下来：紧接的 \$(date) 展开会把 \$? 覆盖成 0
+  rc=0
+  for pid in \"\${pids[@]}\"; do
+    wait \"\$pid\" || rc=1
+  done
   echo \"--- \$(date +%F_%T) END \$3 exit=\$rc ---\" >> \"$CHAIN_LOG\"
+  return \"\$rc\"
 }
 dl HuggingFaceFW/finewiki         \"data/zhwiki/*\"    finewiki     5.5
 dl p208p2002/wudao                \"*.parquet\"        wudao        15

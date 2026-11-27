@@ -11,6 +11,10 @@
 
 from typing import Any, Iterator, Optional, Sequence
 
+EXPERIMENTAL_FEATURES: list[str]
+
+def shutdown_inference_executor() -> bool: ...
+
 class PatternFlavor:
     @staticmethod
     def gpt4() -> PatternFlavor: ...
@@ -18,6 +22,27 @@ class PatternFlavor:
     def llama3() -> PatternFlavor: ...
     @staticmethod
     def custom(pattern: str) -> PatternFlavor: ...
+
+class TokenBuffer:
+    """只读、连续的 int32 编码结果。
+
+    支持 `len()`、整数索引与 buffer protocol；`memoryview(result)` 与
+    `numpy.frombuffer(result, dtype=numpy.int32)` 均零拷贝。不支持切片；
+    需要列表时用 `to_list()`。底层是原生字节序的 int32，不作为跨机器序列化格式。
+    """
+
+    def __len__(self) -> int: ...
+    def __getitem__(self, index: int) -> int: ...
+    def to_list(self) -> list[int]: ...
+
+class DLPackTokens:
+    """CPU int32 独占交接，成功导出一次后不可重试。"""
+    def __len__(self) -> int: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+    def __dlpack__(self, stream: Any = None, *,
+                   max_version: Optional[tuple[int, int]] = None,
+                   dl_device: Optional[tuple[int, int]] = None,
+                   copy: Optional[bool] = None) -> Any: ...
 
 class Encoding:
     ids: list[int]
@@ -167,6 +192,16 @@ class BBPETokenizer:
     def encode_ordinary_parallel(
         self, text: str, num_threads: Optional[int] = None
     ) -> list[int]: ...
+    def encode_ordinary_buffer(self, text: str) -> TokenBuffer:
+        """与 `encode_ordinary` 同路径，返回只读连续缓冲区。"""
+    def encode_ordinary_parallel_buffer(
+        self, text: str, num_threads: Optional[int] = None
+    ) -> TokenBuffer:
+        """与 `encode_ordinary_parallel` 同路径，返回只读连续缓冲区。"""
+    def encode_ordinary_dlpack(self, text: str) -> DLPackTokens: ...
+    def encode_ordinary_parallel_dlpack(
+        self, text: str, num_threads: Optional[int] = None
+    ) -> DLPackTokens: ...
     def decode(self, ids: Sequence[int]) -> str: ...
     def get_utf8_token_props(self, token_id: int) -> tuple[int, int]: ...
     def get_valid_continuations(self, pending_bytes: int) -> list[int]: ...

@@ -37,6 +37,10 @@ logits = [
     "torch>=2.0.0",
     "transformers>=4.30.0",
 ]
+# 仅当需要用 NumPy 直接消费连续 token 缓冲区时才安装；核心编码不依赖它。
+numpy = [
+    "numpy>=1.24.4",
+]
 
 [tool.maturin]
 # 告诉 maturin 你的纯 Python 代码在哪里
@@ -46,3 +50,12 @@ module-name = "bbpe_tokenizer.bbpe_rs"
 # pyo3 绑定不再是 Cargo 的 default feature（否则会污染 crates.io 上的 Rust 用户），
 # Python 扩展构建在这里显式开启。
 features = ["python-extension"]
+[tool.pytest.ini_options]
+# 测试分组是质量门禁的一部分（scripts/check.sh）：
+#   python-base   = pytest -m "not inference and not gpu"
+#   inference-cpu = pytest -m "inference and not gpu"（要求 torch/transformers 已安装）
+# 未打标记者属于基础组；推理测试必须显式标记，避免"缺依赖静默跳过"被当成通过。
+markers = [
+    "inference: 需要真实 torch/transformers 的推理集成测试",
+    "gpu: 需要 CUDA 设备的测试（无设备时必须记录为未验证，不允许默认跳过即通过）",
+]

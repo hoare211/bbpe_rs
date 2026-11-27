@@ -125,6 +125,11 @@ impl Cli {
 
         let input = input.ok_or("--input is required")?;
         let output = output.ok_or("--output is required")?;
+        if bbpe_rs::cli::util::same_path(&input, &output) {
+            return Err(
+                "--input and --output refer to the same file; refusing to overwrite corpus".into(),
+            );
+        }
 
         Ok(Cli {
             input,

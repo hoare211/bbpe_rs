@@ -133,6 +133,82 @@ impl PartialOrd for HeapEntry {
     }
 }
 
+fn refill_heap(
+    global_counts: &AHashMap<u64, u64>,
+    pq: &mut BinaryHeap<HeapEntry>,
+    k: usize,
+    cancel: Option<&CancelToken>,
+    done: usize,
+) -> Result<Option<HeapEntry>, BbpeError> {
+    use std::cmp::Reverse;
+    let mut min_heap = BinaryHeap::with_capacity(k + 1);
+    let mut active = 0usize;
+    for (scanned, (&pair, &count)) in global_counts.iter().enumerate() {
+        if scanned % 65536 == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+            let c = cancel.unwrap();
+            c.set_progress(done);
+            return Err(BbpeError::Cancelled {
+                merges_done: done,
+                reason: c.reason(),
+            });
+        }
+        if count == 0 {
+            continue;
+        }
+        active += 1;
+        min_heap.push(Reverse(HeapEntry { count, pair }));
+        if min_heap.len() > k {
+            min_heap.pop();
+        }
+    }
+    let floor = if active > k {
+        min_heap.peek().map(|r| r.0)
+    } else {
+        None
+    };
+    *pq = min_heap.into_iter().map(|r| r.0).collect();
+    Ok(floor)
+}
+
+/// 从 top-K 惰性堆里取出**全局**最高频 pair（2026-11-20 评审 §4 的落地）。
+///
+/// 堆只保存 top-K 候选 ⟹ "堆里最大的有效条目"未必是全局最大：
+/// `heap_floor` 保存上次重建中最差入选项的完整优先级；遗漏项严格劣于它。
+/// 候选不劣于该边界时可直接采信，否则重建。`None` 表示没有遗漏项。
+/// 返回 `(最优 pair, 因上界不确定触发的重建次数)`。
+fn select_best_pair<F>(
+    pq: &mut BinaryHeap<HeapEntry>,
+    global_counts: &AHashMap<u64, u64>,
+    heap_floor: &mut Option<HeapEntry>,
+    mut refill: F,
+) -> Result<(Option<(u64, u64)>, u64), BbpeError>
+where
+    F: FnMut(&mut BinaryHeap<HeapEntry>) -> Result<Option<HeapEntry>, BbpeError>,
+{
+    let mut floor_refills = 0u64;
+    loop {
+        if let Some(top) = pq.pop() {
+            if let Some(&actual_count) = global_counts.get(&top.pair) {
+                if actual_count == top.count {
+                    if heap_floor.is_none_or(|floor| top >= floor) {
+                        return Ok((Some((top.pair, actual_count)), floor_refills));
+                    }
+                    *heap_floor = refill(pq)?;
+                    floor_refills += 1;
+                    continue;
+                }
+            }
+            // 过期条目（频次已变）直接丢弃，继续弹
+        } else {
+            // 堆空：全表重建
+            *heap_floor = refill(pq)?;
+            if pq.is_empty() {
+                return Ok((None, floor_refills));
+            }
+        }
+    }
+}
+
 // ==========================================
 // 核心优化 3：双态扁平存储 (初始 u8 紧凑，按需升级 u32)
 // 初始阶段所有 token 均为字节 (0-255)，用 u8 存储省 4x 内存；
@@ -706,6 +782,7 @@ impl BBPETrainer {
             merges_fast: rustc_hash::FxHashMap::default(),
             special_tokens, // <--- 现在它拥有了完整的特殊字符！
             pre_tokenizer_pattern: trainer_config.pre_tokenizer_pattern.clone(),
+            max_chunk_bytes: runtime_config.max_chunk_bytes,
             meta: None, // 由 train() 在结束时填充 train 段（模型契约 v1 §7.1）
             // A4：新建 state 尚未落盘，不声明任何 format（与 format_version 一致）
             format: None,
@@ -738,6 +815,7 @@ impl BBPETrainer {
         self.trainer_config.pre_tokenizer_pattern = pre_tokenizer.pattern().to_string();
         // m4/R4-23：meta.train.max_chunk_bytes 由 runtime_config 写出，必须同步
         self.runtime_config.max_chunk_bytes = pre_tokenizer.max_chunk_bytes();
+        self.state.max_chunk_bytes = pre_tokenizer.max_chunk_bytes();
         self.pre_tokenizer = pre_tokenizer;
     }
 
@@ -750,35 +828,13 @@ impl BBPETrainer {
     ///
     /// 本方法按 `new()` 的同一规则重建词表（256 基础字节 + special tokens 尾部坑位），
     /// 并清空 `merges` / `meta`，使 `reset` 后的实例与全新 `new` 的实例等价。
-    pub fn reset(&mut self) {
-        let mut vocab = HashMap::new();
-        for i in 0..=255 {
-            vocab.insert(i, vec![i as u8]);
-        }
-
-        // 与 new() 同一布局：special token 占据词表尾部
-        let base_vocab_size = self
-            .trainer_config
-            .vocab_size
-            .saturating_sub(self.trainer_config.special_tokens.len());
-        let mut special_tokens = HashMap::new();
-        for (i, token) in self.trainer_config.special_tokens.iter().enumerate() {
-            let id = (base_vocab_size + i) as i32;
-            special_tokens.insert(token.clone(), id);
-            vocab.insert(id, token.as_bytes().to_vec());
-        }
-
-        self.state = BpeState {
-            vocab,
-            merges: HashMap::new(),
-            merges_fast: rustc_hash::FxHashMap::default(),
-            special_tokens,
-            pre_tokenizer_pattern: self.trainer_config.pre_tokenizer_pattern.clone(),
-            meta: None,
-            format: None,
-            format_version: None,
-            legacy_pattern_fallback: false,
-        };
+    pub fn reset(&mut self) -> Result<(), BbpeError> {
+        let replacement = Self::new(
+            self.trainer_config.clone(),
+            Some(self.runtime_config.clone()),
+        )?;
+        *self = replacement;
+        Ok(())
     }
 
     /// 当前是否已训练过（`merges` 非空）。供调用方在复用 trainer 前自查。
@@ -891,6 +947,17 @@ impl BBPETrainer {
         if !self.state.merges.is_empty() {
             return Err(BbpeError::AlreadyTrained(self.state.merges.len()));
         }
+
+        // 公开配置允许编辑；读取语料前按当前配置重建初始布局和实际预分词器。
+        // 构造失败不会修改原 state，special 槽位不会与后续 merge ID 冲突。
+        let initialized = Self::new(
+            self.trainer_config.clone(),
+            Some(self.runtime_config.clone()),
+        )?;
+        let meta = self.state.meta.clone();
+        self.state = initialized.state;
+        self.state.meta = meta;
+        self.pre_tokenizer = initialized.pre_tokenizer;
 
         // R5-3：`trainer_config` 是 pub 字段，调用方可在 `new()` 之后直接改写
         // `special_tokens`（绕过构造期校验）；`reset()` 还会按改写后的配置重建
@@ -1264,8 +1331,16 @@ impl BBPETrainer {
         let mut global_counts: AHashMap<u64, u64> = pair_freq;
 
         // 【Step 2】：不将全部 590M pairs 填入 BinaryHeap (省 ~9.4GB)。
-        // 只取 top-K 放入堆。由单调性引理：已有 pair 频次只减不增，
-        // 新增 pair (含 new_id) 的 deltas 会被 push 进堆，故 top-K 覆盖所有候选。
+        // 只取 top-K 放入堆。
+        //
+        // 2026-11-20 评审（top-K 待验证风险）：原注释声称"单调性引理 ⟹ top-K
+        // 覆盖所有候选"，但这**不足以**保证贪心顺序正确。反例（K=2）：
+        // A=3、B=2、C=2，堆内 {A,B}；合并 A 后 B 降到 1（被 push 进堆），C 仍是 2
+        // 但不在堆里 ⟹ 下一轮弹出 (B,1) 且"现值一致"，于是选了 B 而不是 C。
+        // 因此必须维护**遗漏候选的频次上界** `heap_floor`（= 上次重建时第 K 名的
+        // 频次）：所有不在堆里的 pair 频次 ≤ heap_floor，且频次只减不增。
+        // 只有当弹出的有效候选 `count > heap_floor` 时，才能断言它是全局最大；
+        // 否则先重建 top-K 再比较。
         const HEAP_TOP_K: usize = 2_000_000; // 2M × 16B = 32MB
         // 2026-11-06 实测：阈值 10M 时，1GB/150k merges 触发 32 次全表重建，
         // 累计 96s（占 merge 阶段 24%，每次约 3s，因为要扫全部 global_counts
@@ -1273,45 +1348,8 @@ impl BBPETrainer {
         // 内存（40M × 16B − 10M × 16B），在 85GB 级训练里可忽略。
         const HEAP_GC_THRESHOLD: usize = 40_000_000; // 40M × 16B = 640MB
 
-        fn refill_heap(
-            global_counts: &AHashMap<u64, u64>,
-            pq: &mut BinaryHeap<HeapEntry>,
-            k: usize,
-            cancel: Option<&CancelToken>,
-            done: usize,
-        ) -> Result<(), BbpeError> {
-            // 用 min-heap 维护 top-K，O(n) 时间 O(k) 空间
-            // R6-1：单次全表重建实测约 3s，必须能中途退出。
-            use std::cmp::Reverse;
-            let mut min_heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(k + 1);
-            let mut scanned: usize = 0;
-            for (&pair, &count) in global_counts {
-                scanned += 1;
-                if scanned % 65536 == 0 {
-                    if let Some(c) = cancel {
-                        if c.is_cancelled() {
-                            c.set_progress(done);
-                            return Err(BbpeError::Cancelled {
-                                merges_done: done,
-                                reason: c.reason(),
-                            });
-                        }
-                    }
-                }
-                if count == 0 {
-                    continue;
-                }
-                min_heap.push(Reverse(HeapEntry { count, pair }));
-                if min_heap.len() > k {
-                    min_heap.pop();
-                }
-            }
-            *pq = min_heap.into_iter().map(|r| r.0).collect();
-            Ok(())
-        }
-
         let mut pq = BinaryHeap::new();
-        refill_heap(&global_counts, &mut pq, HEAP_TOP_K, cancel, 0)?;
+        let mut heap_floor = refill_heap(&global_counts, &mut pq, HEAP_TOP_K, cancel, 0)?;
 
         let mut shard_active = vec![false; shards_count];
         // Delta 类型升级为 i64
@@ -1334,6 +1372,7 @@ impl BBPETrainer {
         let mut n_remove = 0u64; // global_counts 删除次数
         let mut pq_max = 0usize; // 堆峰值长度
         let mut n_refill = 0u64; // refill_heap 调用次数（O(n) 全表扫描）
+        let mut n_floor_refill = 0u64; // 其中因"遗漏上界不确定"触发的重建（top-K 正确性代价）
         let mut t_refill = 0f64; // refill 累计耗时（含 select 内与 GC 分支）
         let mut n_active = 0u64; // 命中活跃 shard 的次数
         let mut n_shard_apply = 0u64; // apply_merge 调用总次数（含 non-active 跳过）
@@ -1360,28 +1399,22 @@ impl BBPETrainer {
             // （即两个 NUL 字节构成的**合法** pair）。语料含 NUL 时会被误判为"无候选"
             // 而提前终止，且 end_reason 写成 min_frequency_terminated（误导：真实原因是
             // 哨兵冲突而非频次不足）。改用 Option<u64> 后两者语义彻底分离。
-            let mut best: Option<(u64, u64)> = None; // (pair, count)
             let t_blk = std::time::Instant::now();
 
-            loop {
-                if let Some(top) = pq.pop() {
-                    if let Some(&actual_count) = global_counts.get(&top.pair) {
-                        if actual_count == top.count {
-                            best = Some((top.pair, actual_count));
-                            break;
-                        }
-                    }
-                } else {
-                    // 堆空：从 global_counts 重新提取 top-K
-                    let t_r = std::time::Instant::now();
-                    refill_heap(&global_counts, &mut pq, HEAP_TOP_K, cancel, i)?;
-                    t_refill += t_r.elapsed().as_secs_f64();
-                    n_refill += 1;
-                    if pq.is_empty() {
-                        break;
-                    }
-                }
-            }
+            // 选择策略抽到 `select_best_pair`（含遗漏上界判定），便于用小 K 的
+            // 反例做定点回归 —— 这段逻辑的正确性无法靠大语料端到端测试覆盖。
+            let best: Option<(u64, u64)> = {
+                let (chosen, floor_refills) =
+                    select_best_pair(&mut pq, &global_counts, &mut heap_floor, |pq| {
+                        let t_r = std::time::Instant::now();
+                        let floor = refill_heap(&global_counts, pq, HEAP_TOP_K, cancel, i)?;
+                        t_refill += t_r.elapsed().as_secs_f64();
+                        n_refill += 1;
+                        Ok(floor)
+                    })?;
+                n_floor_refill += floor_refills;
+                chosen
+            };
 
             t_select += t_blk.elapsed().as_secs_f64();
 
@@ -1480,7 +1513,7 @@ impl BBPETrainer {
             // 【Step 2】：Lazy Heap GC —— 堆超过阈值时重建为 top-K (不再全量)
             if pq.len() > HEAP_GC_THRESHOLD {
                 let t_r = std::time::Instant::now();
-                refill_heap(&global_counts, &mut pq, HEAP_TOP_K, cancel, i)?;
+                heap_floor = refill_heap(&global_counts, &mut pq, HEAP_TOP_K, cancel, i)?;
                 t_refill += t_r.elapsed().as_secs_f64();
                 n_refill += 1;
                 // shrink_to_fit 是 O(n) 全量拷贝，而重建只读 global_counts、
@@ -1567,7 +1600,7 @@ impl BBPETrainer {
                 100.0 * (el - t_select - t_apply - t_inject - t_gc) / el,
             );
             info!(
-                "[profile] inject 细节：delta {:.1}M | push {:.1}M（其中 <m 的 {:.1}M = {:.1}%）| remove {:.1}M | 堆峰值 {:.1}M | refill {} 次 共 {:.1}s",
+                "[profile] inject 细节：delta {:.1}M | push {:.1}M（其中 <m 的 {:.1}M = {:.1}%）| remove {:.1}M | 堆峰值 {:.1}M | refill {} 次（其中上界触发 {}）共 {:.1}s",
                 n_delta as f64 / 1e6,
                 n_push as f64 / 1e6,
                 n_push_below_m as f64 / 1e6,
@@ -1575,6 +1608,7 @@ impl BBPETrainer {
                 n_remove as f64 / 1e6,
                 pq_max as f64 / 1e6,
                 n_refill,
+                n_floor_refill,
                 t_refill
             );
             info!(
@@ -1639,6 +1673,72 @@ impl BBPETrainer {
         self.state.save_with_options(filepath, opts)?;
         info!("模型已成功保存至: {}", filepath);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod r24_tests {
+    use super::*;
+    use crate::BBPETokenizer;
+
+    #[test]
+    fn r24_public_config_sync_reset_and_chunk_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bbpe_r24_core_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let corpus = dir.join("corpus.txt");
+        std::fs::write(&corpus, "aaaa\naaaa\n").unwrap();
+        let reader = CorpusReader::Text {
+            filepath: corpus.to_string_lossy().into_owned(),
+        };
+        let mut config = TrainerConfig::new(258).with_pre_tokenizer_pattern(".");
+        config.special_tokens = vec!["<S>".to_string()];
+        config.min_frequency = 1;
+        let mut trainer = BBPETrainer::new(config, None).unwrap();
+        trainer.trainer_config.vocab_size = 259;
+        trainer.trainer_config.special_tokens = vec!["<T>".to_string()];
+        trainer.trainer_config.pre_tokenizer_pattern = ".+".to_string();
+        trainer.runtime_config.max_chunk_bytes = 3;
+        trainer.train(&reader).unwrap();
+        trainer.state.validate().unwrap();
+        assert_eq!(trainer.state.special_tokens.get("<T>"), Some(&258));
+        assert_eq!(trainer.state.merges.len(), 2);
+        let expected = trainer.state.merges.clone();
+        trainer.reset().unwrap();
+        trainer.train(&reader).unwrap();
+        assert_eq!(trainer.state.merges, expected);
+        let mut fresh = BBPETrainer::new(
+            trainer.trainer_config.clone(),
+            Some(trainer.runtime_config.clone()),
+        )
+        .unwrap();
+        fresh.train(&reader).unwrap();
+        assert_eq!(fresh.state.merges, expected);
+        let tok = BBPETokenizer::from_state(trainer.state.clone()).unwrap();
+        assert_eq!(tok.encode_ordinary_checked("aaaa").unwrap(), vec![257, 97]);
+        for no_meta in [false, true] {
+            let model = dir.join(format!("model_{no_meta}.json"));
+            tok.save_with_options(model.to_str().unwrap(), SaveOptions { no_meta })
+                .unwrap();
+            let loaded = BBPETokenizer::load(model.to_str().unwrap()).unwrap();
+            assert_eq!(loaded.state().max_chunk_bytes, 3);
+            assert_eq!(
+                loaded.encode_ordinary_checked("aaaa").unwrap(),
+                vec![257, 97]
+            );
+        }
+        let old_path = dir.join("legacy.json");
+        let mut old_model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("model_true.json")).unwrap()).unwrap();
+        old_model.as_object_mut().unwrap().remove("max_chunk_bytes");
+        std::fs::write(&old_path, serde_json::to_vec(&old_model).unwrap()).unwrap();
+        let old = BBPETokenizer::load(old_path.to_str().unwrap()).unwrap();
+        assert_eq!(old.state().max_chunk_bytes, 512);
+        assert_eq!(old.encode_ordinary_checked("aaaa").unwrap(), vec![256, 256]);
+        let before = trainer.state.merges.clone();
+        trainer.trainer_config.pre_tokenizer_pattern = "(".to_string();
+        assert!(trainer.reset().is_err());
+        assert_eq!(trainer.state.merges, before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -1801,5 +1901,185 @@ mod corpus_guard_tests {
         trainer.train(&reader).expect("text reader 应正常训练");
         assert!(trainer.is_trained(), "正常语料训练后应处于已训练态");
         let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod top_k_select_tests {
+    //! 2026-11-20 评审 §4（top-K 候选堆可能破坏全局贪心顺序）的定点回归。
+    //!
+    //! 端到端训练测试**无法**覆盖这条：要触发必须"活跃 pair 数 > K 且遗漏候选
+    //! 后来居上"。这里用一个可配置的小 K 复现同一逻辑，并与"全量优先队列"逐轮
+    //! 对拍。
+
+    use super::{AHashMap, BinaryHeap, HeapEntry, refill_heap, select_best_pair};
+
+    fn pair(p0: u32, p1: u32) -> u64 {
+        ((p0 as u64) << 32) | p1 as u64
+    }
+
+    /// 生产同款 top-K 重建：返回 (堆, 遗漏上界)
+    fn build_top_k(
+        counts: &AHashMap<u64, u64>,
+        k: usize,
+    ) -> (BinaryHeap<HeapEntry>, Option<HeapEntry>) {
+        let mut heap = BinaryHeap::new();
+        let floor = refill_heap(counts, &mut heap, k, None, 0).unwrap();
+        (heap, floor)
+    }
+
+    fn refill_into(
+        pq: &mut BinaryHeap<HeapEntry>,
+        counts: &AHashMap<u64, u64>,
+        k: usize,
+    ) -> Option<HeapEntry> {
+        let (heap, floor) = build_top_k(counts, k);
+        *pq = heap;
+        floor
+    }
+
+    /// 全量优先队列：把所有条目放进堆（无 K 截断），模拟"参考实现"的贪心顺序。
+    fn full_queue_best(pq: &mut BinaryHeap<HeapEntry>, counts: &AHashMap<u64, u64>) -> Option<u64> {
+        while let Some(top) = pq.pop() {
+            if counts.get(&top.pair) == Some(&top.count) {
+                return Some(top.pair);
+            }
+        }
+        None
+    }
+
+    /// 评审给出的反例：K=2 时 A=3 / B=2 / C=2，合并 A 后 B 降为 1、C 仍为 2。
+    /// 只按"堆内最大有效条目"选会选出 B(1)，必须重建后才能选出 C(2)。
+    #[test]
+    fn r_topk_counterexample_picks_global_max() {
+        let a = pair(1, 2);
+        let b = pair(1, 3); // 与 C 同频，pair 字典序更小 ⟹ 在 top-2 内
+        let c = pair(5, 6);
+
+        let mut counts: AHashMap<u64, u64> = AHashMap::new();
+        counts.insert(a, 3);
+        counts.insert(b, 2);
+        counts.insert(c, 2);
+
+        let (mut pq, mut floor) = build_top_k(&counts, 2);
+        assert_eq!(floor.unwrap().count, 2, "top-2 的第 2 名频次为 2");
+
+        // 模拟合并 A：A 退出候选，B 的频次被抵消到 1（新条目入堆），C 不变
+        counts.remove(&a);
+        counts.insert(b, 1);
+        pq.push(HeapEntry { count: 1, pair: b });
+
+        let (best, floor_refills) = select_best_pair(&mut pq, &counts, &mut floor, |pq| {
+            Ok(refill_into(pq, &counts, 2))
+        })
+        .unwrap();
+
+        assert_eq!(
+            best,
+            Some((c, 2)),
+            "必须选频次 2 的 C，而不是被 top-K 截断漏掉后弹出的 B(1)"
+        );
+        assert!(floor_refills >= 1, "该场景必须触发一次上界重建");
+    }
+
+    #[test]
+    fn followup_equal_frequency_platform_does_not_refill_each_round() {
+        let mut counts: AHashMap<u64, u64> = (0..100).map(|p| (p, 2)).collect();
+        let (mut pq, mut floor) = build_top_k(&counts, 20);
+        let mut refills = 0;
+        for expected in 0..100 {
+            let (best, _) = select_best_pair(&mut pq, &counts, &mut floor, |pq| {
+                refills += 1;
+                Ok(refill_into(pq, &counts, 20))
+            })
+            .unwrap();
+            assert_eq!(best, Some((expected, 2)));
+            counts.remove(&expected);
+        }
+        assert_eq!(refills, 4);
+    }
+
+    /// 逐轮对拍同时验证频次与 pair 的确定性全序。
+    #[test]
+    fn r_topk_matches_full_queue_over_random_workload() {
+        fn next_rand(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *state >> 33
+        }
+
+        for seed in 0..8u64 {
+            let mut rand_state = 0x5eed_0000 + seed;
+            // 12 个候选 pair，频次 1..=6（故意留出重复频次，模拟真实并列表）
+            let mut counts: AHashMap<u64, u64> = AHashMap::new();
+            let mut pairs = Vec::new();
+            for i in 0..12u32 {
+                let p = pair(i, i + 1);
+                pairs.push(p);
+                counts.insert(p, 1 + (next_rand(&mut rand_state) % 6));
+            }
+
+            const K: usize = 3;
+            let (mut pq, mut floor) = build_top_k(&counts, K);
+            let mut full: BinaryHeap<HeapEntry> = counts
+                .iter()
+                .map(|(&pair, &count)| HeapEntry { count, pair })
+                .collect();
+
+            for _round in 0..25 {
+                let (topk_best, _) = select_best_pair(&mut pq, &counts, &mut floor, |pq| {
+                    Ok(refill_into(pq, &counts, K))
+                })
+                .unwrap();
+                let expect = full_queue_best(&mut full, &counts);
+
+                match (topk_best, expect) {
+                    (None, None) => break,
+                    (Some((p1, c1)), Some(p2)) => {
+                        let c2 = counts[&p2];
+                        assert_eq!(
+                            (p1, c1),
+                            (p2, c2),
+                            "top-K 必须选中与全量队列相同频次的 pair（seed={seed}, 轮次 {_round}）"
+                        );
+                    }
+                    (a, b) => panic!("候选集合不一致：top-K={a:?} 全量={b:?}"),
+                }
+
+                // 模拟一轮合并：被选 pair 退出，另外两个随机 pair 频次 -1，
+                // 并新增一个候选（模拟 new_id 相关的新 pair）。计数变化同时
+                // 推入两个堆（与生产代码一致）。
+                let chosen = topk_best.unwrap().0;
+                counts.remove(&chosen);
+                for _ in 0..2 {
+                    let idx = (next_rand(&mut rand_state) % pairs.len() as u64) as usize;
+                    let p = pairs[idx];
+                    if let Some(c) = counts.get_mut(&p) {
+                        if *c > 0 {
+                            *c -= 1;
+                        }
+                        let nc = *c;
+                        if nc == 0 {
+                            counts.remove(&p);
+                        } else {
+                            pq.push(HeapEntry { count: nc, pair: p });
+                            full.push(HeapEntry { count: nc, pair: p });
+                        }
+                    }
+                }
+                let new_pair = pair(100 + _round as u32, 200);
+                let new_count = 1 + (next_rand(&mut rand_state) % 4);
+                counts.insert(new_pair, new_count);
+                pq.push(HeapEntry {
+                    count: new_count,
+                    pair: new_pair,
+                });
+                full.push(HeapEntry {
+                    count: new_count,
+                    pair: new_pair,
+                });
+            }
+        }
     }
 }

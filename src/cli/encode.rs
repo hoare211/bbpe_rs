@@ -76,7 +76,19 @@ pub fn run(args: Vec<String>) -> CliResult {
     )?;
 
     let allowed: HashSet<&str> = allowed_special.iter().map(String::as_str).collect();
-    let enc = tok.encode(&text, &allowed, all_special);
+    // R07（2026-11-20 评审）：必须走**严格**路径。原实现用非严格 `encode()`：
+    // 预分词器报告"有间隙未被覆盖"时只 eprintln 告警，然后打印**部分** token 的
+    // 成功 JSON 并退出 0 ⟹ 依赖退出码的流水线会静默接受丢文本的结果。
+    // 严格路径下失败即非零退出，且 stdout 不会出现半截成功 JSON。
+    let enc = tok
+        .encode_checked(&text, &allowed, all_special)
+        .map_err(|e| {
+            format!(
+                "编码失败：{e}\n\
+             （预分词 pattern 未覆盖全部文本，或正则运行期出错；\
+             本次不产出任何 ids/tokens，退出码非 0）"
+            )
+        })?;
 
     if json {
         // 机器可读输出：ids / tokens / offsets 全量（供回归与管道消费）

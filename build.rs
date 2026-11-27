@@ -40,10 +40,29 @@ fn main() {
     // 注意：打包发布（无 .git 目录）时这些路径不存在，`rerun-if-changed` 指向
     // 缺失文件只会让 cargo 跳过重跑，git 命令失败已被上面的 `unwrap_or`
     // 兜底为 "unknown"，不会破坏 CI。
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
-        if let Some(r) = head.trim().strip_prefix("ref: ") {
-            println!("cargo:rerun-if-changed=.git/{r}");
+    let git_path = |name: &str| -> Option<std::path::PathBuf> {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "--git-path", name])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(
+            String::from_utf8(output.stdout).ok()?.trim(),
+        ))
+    };
+    if let Some(head_path) = git_path("HEAD") {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head) = std::fs::read_to_string(head_path) {
+            if let Some(reference) = head.trim().strip_prefix("ref: ") {
+                if let Some(path) = git_path(reference) {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
         }
     }
-    println!("cargo:rerun-if-changed=.git/packed-refs");
+    if let Some(path) = git_path("packed-refs") {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }

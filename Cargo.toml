@@ -48,6 +48,14 @@ name = "bbpe_rs"
 default = []
 # 仅在需要编译为 Python 扩展时激活 pyo3
 python-extension = ["pyo3"]
+# 仅供基准 A/B 使用：编译期关闭推理取消检查点，用来量出“检查成本”的上界。
+# 不要用于发布产物（Ctrl+C 将不再能打断长推理）。
+experiment-no-cancel-checks = []
+# 仅供绑定成本归因/缓冲区原型使用：暴露 `_bench_*` 与只读 TokenBuffer。
+# 不要用于发布产物；`experimental_features()` 会登记它，安装态冒烟据此拒绝。
+# 注意：该 feature 只能用于 `maturin build`（cdylib 允许未定义符号）；
+# 不要用它跑 `cargo test`——extension-module 下的测试二进制无法解析 libpython 符号。
+bench-attribution = []
 
 # ---------- 统一入口 ----------
 [[bin]]
@@ -129,10 +137,11 @@ name = "run_real_data"
 [[bin]]
 name = "freeze_probe"
 
-# ---------- 历史评审测试 ----------
-# 已合并到 `tests/reviews/main.rs` 这**一个**测试目标（名为 `reviews`）。
-# 各期文件（review_YYYYMMDD.rs）放在 tests/reviews/ 子目录下作为模块编入，
-# 避免"一个评审文件 = 一个 50MB+ 测试二进制"。新增评审请见该文件顶部说明。
+# 绑定成本归因：与 Python 扩展同依赖、同 profile 的纯引擎参考路径。
+# 用 `--no-default-features` 构建，避免把 pyo3 混进“引擎侧”样本。
+[[bin]]
+name = "bench_attribution"
+test = false
 
 [dependencies]
 # 2026-11-07 依赖升级实测（41MB jsonl / vocab 8000 / 本机）：

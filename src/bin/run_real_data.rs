@@ -14,8 +14,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing_subscriber::fmt().with_target(false).init();
 
-    let jsonl_path = "data/corpus.jsonl";
-    let model_path = "output/model.json";
+    // let jsonl_path = "data/pretrain_t2t_mini_tail_100k.jsonl";
+    let jsonl_path = "data/pretrain_t2t_mini.jsonl";
+    // let jsonl_path = "data/pretrain_t2t.jsonl";
+    // let jsonl_path = "data/sft_t2t_mini.jsonl";
+    // let model_path = "output/rs_real_model_6k.json";
+    let model_path = "output/rs_real_model.json";
 
     info!("启动纯 Rust 极速训练 (直接流式解析 JSONL)...");
 

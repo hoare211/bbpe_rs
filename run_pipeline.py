@@ -14,8 +14,10 @@ from bbpe_tokenizer import (
     init_rust_logger
 )
 
-DATA_PATH = 'data/train.jsonl'
-TOKENIZER_DIR = './tokenizer_output/'
+# DATA_PATH = 'data/sft_t2t_mini.jsonl'
+# DATA_PATH = 'data/pretrain_t2t_mini.jsonl'
+DATA_PATH = 'data/pretrain_t2t.jsonl'
+TOKENIZER_DIR = './model_learn_tokenizer/'
 VOCAB_SIZE = 6400
 SPECIAL_TOKENS_NUM = 36
 

@@ -210,7 +210,25 @@ impl PreTokenizer {
     /// 因此本方法把"未覆盖"当作**硬错误**：报出缺失的字节区间与内容样本，
     /// 让使用者能直接定位并修好 pattern。`Err` 时已回调的 chunk 仍属有效产出，
     /// 但语义是"本次切分**不完整**"，调用方应丢弃本轮结果而非当作完整语料。
-    pub fn tokenize_with_checked<'a, F>(&self, line: &'a str, mut f: F) -> Result<(), BbpeError>
+    pub fn tokenize_with_checked<'a, F>(&self, line: &'a str, f: F) -> Result<(), BbpeError>
+    where
+        F: FnMut(&'a [u8], usize),
+    {
+        self.tokenize_with_checked_cancel(line, None, f)
+    }
+
+    /// [`Self::tokenize_with_checked`] 的可取消版本。
+    ///
+    /// 在入口、每次正则迭代前后、chunk 回调后和返回前检查取消。
+    /// 单次正则迭代器 `next()`（含长匹配或无匹配扫描）不可抢占；chunk
+    /// 切分发生在匹配返回后，不能缩短该扫描区间。回调自身也不可抢占。
+    /// 取消时返回 [`BbpeError::InferenceCancelled`]，调用方应丢弃本轮结果。
+    pub fn tokenize_with_checked_cancel<'a, F>(
+        &self,
+        line: &'a str,
+        cancel: crate::tokenizer::CancelCheck<'_>,
+        mut f: F,
+    ) -> Result<(), BbpeError>
     where
         F: FnMut(&'a [u8], usize),
     {
@@ -224,8 +242,20 @@ impl PreTokenizer {
 
         // A2：逐次比对"上一个匹配的结束"与"下一个匹配的开始"，
         // 二者不等即说明中间有**未被预分词**的间隙。
+        let check_cancel = || {
+            if crate::tokenizer::cancelled(cancel) {
+                return Err(BbpeError::InferenceCancelled(cancel.unwrap().reason()));
+            }
+            Ok(())
+        };
+        check_cancel()?;
         let mut covered_to = 0usize;
-        for mat_result in self.regex.find_iter(line) {
+        let mut matches = self.regex.find_iter(line);
+        loop {
+            check_cancel()?;
+            let mat_result = matches.next();
+            check_cancel()?;
+            let Some(mat_result) = mat_result else { break };
             // 次要但仍需处理：运行期错误（如回溯超限）此前被静默丢弃
             let mat = mat_result.map_err(|e| {
                 BbpeError::PreTokenize(format!(
@@ -252,6 +282,7 @@ impl PreTokenizer {
 
             if chunk.len() <= max_chunk {
                 f(chunk.as_bytes(), m_start);
+                check_cancel()?;
                 continue;
             }
 
@@ -278,11 +309,14 @@ impl PreTokenizer {
                         end = next;
                     }
                 }
+                check_cancel()?;
                 f(&bytes[start..end], m_start + start);
+                check_cancel()?;
                 start = end;
             }
         }
 
+        check_cancel()?;
         // 尾部间隙：最后一个匹配之后剩下的部分
         if covered_to < line.len() {
             return Err(PreTokenizeError::gap(&line[covered_to..], covered_to));
@@ -323,6 +357,47 @@ impl PreTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_cancel_pretokenizer_entry_callback_and_tail() {
+        use crate::cancel::{CancelReason, CancelToken};
+        for cap in [0, 2] {
+            let pt = PreTokenizer::with_max_chunk_bytes("(?s).+", cap).unwrap();
+            let token = CancelToken::new();
+            token.cancel(CancelReason::User);
+            let result =
+                pt.tokenize_with_checked_cancel("", Some(&token), |_, _| panic!("空串不应回调"));
+            assert_eq!(
+                result.is_ok(),
+                cfg!(feature = "experiment-no-cancel-checks")
+            );
+            for text in ["ab", "abcdef"] {
+                let token = CancelToken::new();
+                let mut callbacks = 0;
+                let result = pt.tokenize_with_checked_cancel(text, Some(&token), |_, _| {
+                    callbacks += 1;
+                    token.cancel(CancelReason::User);
+                });
+                if cfg!(feature = "experiment-no-cancel-checks") {
+                    assert!(result.is_ok());
+                    assert_eq!(
+                        callbacks,
+                        if cap == 0 {
+                            1
+                        } else {
+                            text.len().checked_div(cap).unwrap_or(0)
+                        }
+                    );
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(BbpeError::InferenceCancelled(CancelReason::User))
+                    ));
+                    assert_eq!(callbacks, 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_utf8_safe_chunking() {

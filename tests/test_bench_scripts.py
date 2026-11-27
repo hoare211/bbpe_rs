@@ -8,6 +8,11 @@
 """
 import importlib.util
 import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -133,3 +138,64 @@ def test_build_bench_text_consumes_parsed(bench_encode):
     assert "{" not in text and '"text"' not in text
     assert "你好" in text and "world" in text
     assert len(text.encode("utf-8")) >= 20
+
+
+# ---------------------------------------------------------------- D05 流水线
+def _stub_bbpe(tmp_path: Path) -> Path:
+    """run_all.sh 的环境检查只验证可执行文件存在；预算/失败路径不会真的训练。"""
+    stub = tmp_path / "bbpe"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    return stub
+
+
+def _run_pipeline(tmp_path: Path, run_id: str, corpus: Path, budget: str):
+    env = os.environ.copy()
+    env.update(
+        {
+            "RUN_ID": run_id,
+            "BUDGET_CONFIRMED": budget,
+            "PYTHON": sys.executable,
+            "BBPE": str(_stub_bbpe(tmp_path)),
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(BENCH_DIR / "run_all.sh"), str(corpus), "4096"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc, BENCH_DIR / "runs" / run_id / "manifest.json"
+
+
+def test_run_all_records_failed_stage(tmp_path):
+    run_id = f"pytest-fail-{os.getpid()}"
+    run_dir = BENCH_DIR / "runs" / run_id
+    try:
+        proc, manifest_path = _run_pipeline(
+            tmp_path, run_id, tmp_path / "missing.jsonl", "1"
+        )
+        assert proc.returncode != 0, "语料不存在必须以非零码失败"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["status"] == "failed"
+        assert manifest["failed_stage"].startswith("0/8")
+        assert manifest["failed_exit_code"] == 1
+        assert (run_dir / "failed_stage.txt").exists()
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def test_run_all_blocks_without_budget_confirmation(tmp_path):
+    run_id = f"pytest-budget-{os.getpid()}"
+    run_dir = BENCH_DIR / "runs" / run_id
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"text": "hello 你好"}\n' * 10, encoding="utf-8")
+    try:
+        proc, manifest_path = _run_pipeline(tmp_path, run_id, corpus, "0")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["status"] == "blocked-budget", "未确认预算不得启动训练"
+        assert manifest["failed_stage"] is None
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)

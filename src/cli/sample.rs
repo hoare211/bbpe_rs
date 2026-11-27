@@ -5,8 +5,11 @@
 // 日常训练**不需要它**：`bbpe train --sample-rate ...` 已把采样内建（见 train.rs）。
 // 只有当你需要"同一份样本训多个模型"或"做 rate₁ ⊆ rate₂ 嵌套对照"时才用本命令。
 
-use super::util::{CliResult, ensure_parent, human_bytes, same_path};
-use crate::sampling::{SampleParams, sample_lines};
+use super::util::{
+    CliResult, TempFileGuard, commit_staged_outputs, ensure_parent, human_bytes, same_path,
+};
+use crate::sampling::{SampleParams, sample_lines_cancel};
+use crate::tokenizer::create_staging_file;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
@@ -98,20 +101,30 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
 
 pub fn run(args: Vec<String>) -> CliResult {
     let a = parse(args)?;
+    let cancel = super::util::sigint_cancel_token();
     ensure_parent(&a.train_out)?;
 
     let fin = File::open(&a.input)?;
     let mut reader = BufReader::with_capacity(1 << 20, fin);
-    let mut train_w = BufWriter::with_capacity(1 << 20, File::create(&a.train_out)?);
+    // D02：显式输出先写同目录独占暂存，采样完整成功后才 rename 提交。
+    // 采样中途失败不会改动已有目标文件；多文件之间不是联合事务。
+    let (train_file, train_stage) = create_staging_file(&a.train_out)?;
+    let mut staged_outputs: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        vec![(std::path::PathBuf::from(&a.train_out), train_stage.clone())];
+    let mut _staging_guards = vec![TempFileGuard::new(train_stage)];
+    let mut train_w = BufWriter::with_capacity(1 << 20, train_file);
     let mut held_w = match &a.heldout_out {
         Some(p) => {
             ensure_parent(p)?;
-            Some(BufWriter::with_capacity(1 << 20, File::create(p)?))
+            let (f, staging) = create_staging_file(p)?;
+            _staging_guards.push(TempFileGuard::new(staging.clone()));
+            staged_outputs.push((std::path::PathBuf::from(p), staging));
+            Some(BufWriter::with_capacity(1 << 20, f))
         }
         None => None,
     };
 
-    let s = sample_lines(
+    let s = sample_lines_cancel(
         &mut reader,
         &mut train_w,
         held_w.as_mut(),
@@ -122,13 +135,20 @@ pub fn run(args: Vec<String>) -> CliResult {
             heldout_seed: a.heldout_seed,
             max_bytes: a.max_bytes,
         },
+        Some(&cancel),
     )?;
     train_w.flush()?;
+    train_w.get_ref().sync_all()?;
     drop(train_w);
     if let Some(w) = held_w.as_mut() {
         w.flush()?;
+        w.get_ref().sync_all()?;
     }
     drop(held_w);
+    if cancel.is_cancelled() {
+        return Err("采样被取消（Ctrl+C）".into());
+    }
+    commit_staged_outputs(&mut staged_outputs)?;
 
     if s.total_bytes >= a.max_bytes {
         println!("[截断] 已达 --max-bytes 上限");

@@ -1,6 +1,6 @@
 # bbpe_rs
 
-[![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/ci.yml)
+[![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 
 用 Rust 实现的 byte-level BPE 分词器训练器与编码器，带 Python 绑定。为
@@ -26,7 +26,9 @@ English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README
   `bbpe inspect` 会重新校验，失败时以非零退出码结束。
 - **Python 绑定** —— 训练与长文本编码释放 GIL，支持 `Ctrl+C`、
   `CancellationToken` 与 `timeout`。
-- **`src/` 零 `unsafe`**。
+- **TokenBuffer / DLPack** —— 大批量编码结果可作为只读连续缓冲区消费，
+  或独占交接给 CPU Tensor，无需先物化为 Python `list[int]`。
+- **Rust 核心零 `unsafe`** —— FFI 相关的 `unsafe` 仅隔离在 Python 绑定层。
 
 ## 快速上手
 
@@ -103,6 +105,16 @@ print(ids, tok.decode(ids))
 pip install "bbpe_tokenizer[logits]"
 ```
 
+大批量结果无需先物化为 Python `list[int]`：
+
+```python
+buf = tok.encode_ordinary_parallel_buffer(text, num_threads=8)
+view = memoryview(buf)  # 只读、连续 int32
+```
+
+`encode_ordinary_dlpack(text)` 可一次性独占交接给 `torch.from_dlpack(...)`。
+NumPy 为可选依赖：`pip install "bbpe_tokenizer[numpy]"`。
+
 ## 性能
 
 以下为单机 43 GB 内存 + SSD、中文网页语料、10 万词表下的实测值，仅供参考，
@@ -138,6 +150,7 @@ python/         Python 包（Rust 扩展的薄封装）
 tests/          Rust 集成测试与 pytest 用例
 bench/          大语料准备与编码基准
 examples/       小型 Rust 探针
+scripts/        共享质量门禁与发布工具
 docs/           使用说明（中文）
 ```
 

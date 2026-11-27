@@ -43,7 +43,8 @@ pub fn create_run_dir(base: impl AsRef<Path>) -> std::io::Result<PathBuf> {
         nanos,
         seq
     ));
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(base.as_ref())?;
+    fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -57,7 +58,10 @@ pub fn write_run(path: &Path, map: &AHashMap<Vec<u8>, u64>) -> std::io::Result<(
     let mut len_buf = [0u8; 4];
     let mut cnt_buf = [0u8; 8];
     for (bytes, count) in &sorted {
-        len_buf.copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "run word too long")
+        })?;
+        len_buf.copy_from_slice(&len.to_le_bytes());
         w.write_all(&len_buf)?;
         w.write_all(bytes)?;
         cnt_buf.copy_from_slice(&count.to_le_bytes());
@@ -70,13 +74,17 @@ pub fn write_run(path: &Path, map: &AHashMap<Vec<u8>, u64>) -> std::io::Result<(
 /// 单个 sorted run 的读取游标。
 struct RunReader {
     reader: BufReader<File>,
+    remaining: u64,
     cur: Option<(Vec<u8>, u64)>,
 }
 
 impl RunReader {
     fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let remaining = file.metadata()?.len();
         let mut r = Self {
-            reader: BufReader::with_capacity(8 * 1024 * 1024, File::open(path)?),
+            reader: BufReader::with_capacity(64 * 1024, file),
+            remaining,
             cur: None,
         };
         r.advance()?;
@@ -85,24 +93,48 @@ impl RunReader {
 
     /// 读取下一条记录到 cur；文件末尾则 cur = None。
     fn advance(&mut self) -> std::io::Result<()> {
-        let mut len_buf = [0u8; 4];
-        match self.reader.read_exact(&mut len_buf) {
-            Ok(()) => {
-                let len = u32::from_le_bytes(len_buf) as usize;
-                let mut bytes = vec![0u8; len];
-                self.reader.read_exact(&mut bytes)?;
-                let mut cnt_buf = [0u8; 8];
-                self.reader.read_exact(&mut cnt_buf)?;
-                let count = u64::from_le_bytes(cnt_buf);
-                self.cur = Some((bytes, count));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                self.cur = None;
-            }
-            Err(e) => return Err(e),
+        self.cur = None;
+        if self.remaining == 0 {
+            return Ok(());
         }
+        let mut len_buf = [0u8; 4];
+        self.reader.read_exact(&mut len_buf)?;
+        self.remaining = self.remaining.checked_sub(4).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated run header")
+        })?;
+        let len = u32::from_le_bytes(len_buf);
+        let record_len = u64::from(len) + 8;
+        if record_len > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "run record exceeds remaining file length",
+            ));
+        }
+        let len = usize::try_from(len).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "run word too long")
+        })?;
+        let bytes = read_run_word(&mut self.reader, len)?;
+        let mut cnt_buf = [0u8; 8];
+        self.reader.read_exact(&mut cnt_buf)?;
+        self.remaining -= record_len;
+        let count = u64::from_le_bytes(cnt_buf);
+        self.cur = Some((bytes, count));
         Ok(())
     }
+}
+
+fn read_run_word(reader: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    while bytes.len() < len {
+        let chunk_len = (len - bytes.len()).min(chunk.len());
+        reader.read_exact(&mut chunk[..chunk_len])?;
+        bytes
+            .try_reserve(chunk_len)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::OutOfMemory, err))?;
+        bytes.extend_from_slice(&chunk[..chunk_len]);
+    }
+    Ok(bytes)
 }
 
 /// 堆项：按 bytes 字典序最小堆。
@@ -128,15 +160,65 @@ impl PartialOrd for HeapItem {
     }
 }
 
+const MAX_MERGE_FAN_IN: usize = 32;
+
+struct MergeWorkspace(PathBuf);
+
+impl Drop for MergeWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 多路归并迭代器：合并多个 sorted run，输出去重后的 (word, total_count)。
-/// 相同 bytes 的记录跨 run 求和。
+/// 超过 32 路时先进行有界多轮归并；临时文件随迭代器释放，源文件不变。
 pub struct RunMerger {
     readers: Vec<RunReader>,
     heap: BinaryHeap<HeapItem>,
+    _workspace: Option<MergeWorkspace>,
 }
 
 impl RunMerger {
     pub fn new(paths: &[PathBuf]) -> std::io::Result<Self> {
+        if paths.len() <= MAX_MERGE_FAN_IN {
+            return Self::open_runs(paths);
+        }
+        let workspace = MergeWorkspace(create_run_dir(std::env::temp_dir())?);
+        let mut current = paths.to_vec();
+        let mut round = 0;
+        while current.len() > MAX_MERGE_FAN_IN {
+            let mut next = Vec::new();
+            for (group, chunk) in current.chunks(MAX_MERGE_FAN_IN).enumerate() {
+                let path = workspace.0.join(format!("merge_{round}_{group}.bin"));
+                let mut merger = Self::open_runs(chunk)?;
+                let mut writer =
+                    BufWriter::new(File::options().write(true).create_new(true).open(&path)?);
+                while let Some((bytes, count)) = merger.next_word()? {
+                    let len = u32::try_from(bytes.len()).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "run word too long")
+                    })?;
+                    writer.write_all(&len.to_le_bytes())?;
+                    writer.write_all(&bytes)?;
+                    writer.write_all(&count.to_le_bytes())?;
+                }
+                writer.flush()?;
+                next.push(path);
+            }
+            if round > 0 {
+                for path in &current {
+                    fs::remove_file(path)?;
+                }
+            }
+            current = next;
+            round += 1;
+        }
+        let mut merger = Self::open_runs(&current)?;
+        merger._workspace = Some(workspace);
+        Ok(merger)
+    }
+
+    fn open_runs(paths: &[PathBuf]) -> std::io::Result<Self> {
+        debug_assert!(paths.len() <= MAX_MERGE_FAN_IN);
         let mut readers = Vec::with_capacity(paths.len());
         for p in paths {
             readers.push(RunReader::open(p)?);
@@ -150,7 +232,11 @@ impl RunMerger {
                 });
             }
         }
-        Ok(Self { readers, heap })
+        Ok(Self {
+            readers,
+            heap,
+            _workspace: None,
+        })
     }
 
     /// 弹出下一个去重合并后的 (word, total_count)。无更多记录返回 None。
@@ -182,7 +268,12 @@ impl RunMerger {
                 let item = self.heap.pop().unwrap();
                 let ri = item.run_idx;
                 if let Some((_, c)) = &self.readers[ri].cur {
-                    total += *c;
+                    total = total.checked_add(*c).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "run word count overflow",
+                        )
+                    })?;
                 }
                 self.readers[ri].advance()?;
                 if let Some((b, _)) = &self.readers[ri].cur {
@@ -289,6 +380,180 @@ impl SpillingBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r25_merge_count_overflow_returns_error() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..=MAX_MERGE_FAN_IN {
+            let path = dir.join(format!("overflow_{i}.bin"));
+            let mut map = AHashMap::new();
+            map.insert(b"word".to_vec(), if i == 0 { u64::MAX } else { 1 });
+            write_run(&path, &map).unwrap();
+            paths.push(path);
+        }
+        let mut merger = RunMerger::new(&paths[..1]).unwrap();
+        assert_eq!(
+            merger.next_word().unwrap(),
+            Some((b"word".to_vec(), u64::MAX))
+        );
+        let mut merger = RunMerger::new(&paths[..2]).unwrap();
+        assert_eq!(
+            merger.next_word().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let err = match RunMerger::new(&paths) {
+            Err(err) => err,
+            Ok(_) => panic!("multi-pass merge must reject count overflow"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r25_bad_record_lengths_return_errors() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let path = dir.join("bad_length.bin");
+        for prefix in [
+            Vec::new(),
+            [1u32.to_le_bytes().as_slice(), b"a", &1u64.to_le_bytes()].concat(),
+        ] {
+            for record in [
+                u32::MAX.to_le_bytes().to_vec(),
+                [3u32.to_le_bytes().as_slice(), b"ab"].concat(),
+                [1u32.to_le_bytes().as_slice(), b"a", &[0; 7]].concat(),
+            ] {
+                fs::write(&path, [prefix.as_slice(), &record].concat()).unwrap();
+                let err = match RunMerger::new(std::slice::from_ref(&path)) {
+                    Err(err) => err,
+                    Ok(mut merger) => merger.next_word().unwrap_err(),
+                };
+                assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r25_sparse_file_truncated_after_metadata_returns_error() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let path = dir.join("sparse.bin");
+        fs::write(&path, u32::MAX.to_le_bytes()).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let remaining = u64::from(u32::MAX) + 12;
+        writer.set_len(remaining).unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), remaining);
+        let mut reader = RunReader {
+            reader: BufReader::new(file),
+            remaining,
+            cur: None,
+        };
+        writer.set_len(4).unwrap();
+        assert_eq!(
+            reader.advance().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r25_long_and_empty_words_roundtrip() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let path = dir.join("long.bin");
+        let long = vec![b'x'; 3 * 64 * 1024 + 17];
+        let mut map = AHashMap::new();
+        map.insert(Vec::new(), 2);
+        map.insert(long.clone(), 3);
+        write_run(&path, &map).unwrap();
+        let mut merger = RunMerger::new(&[path]).unwrap();
+        assert_eq!(merger.next_word().unwrap(), Some((Vec::new(), 2)));
+        assert_eq!(merger.next_word().unwrap(), Some((long, 3)));
+        assert!(merger.next_word().unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r25_word_reads_are_bounded_and_propagate_errors() {
+        struct FailingReader(usize);
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buf.len() <= 64 * 1024);
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("injected read failure"));
+                }
+                self.0 -= 1;
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        let err = read_run_word(&mut FailingReader(2), u32::MAX as usize).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(err.to_string(), "injected read failure");
+    }
+
+    #[test]
+    fn r24_truncated_headers_are_errors_at_start_and_after_records() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let path = dir.join("run.bin");
+        for prefix in [
+            Vec::new(),
+            [1u32.to_le_bytes().as_slice(), b"a", &1u64.to_le_bytes()].concat(),
+        ] {
+            for trailing in 1..=3 {
+                let mut bytes = prefix.clone();
+                bytes.extend_from_slice(&[1, 0, 0][..trailing]);
+                fs::write(&path, bytes).unwrap();
+                match RunMerger::new(std::slice::from_ref(&path)) {
+                    Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+                    Ok(mut merger) => assert_eq!(
+                        merger.next_word().unwrap_err().kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                    ),
+                }
+            }
+        }
+        fs::write(&path, []).unwrap();
+        assert!(
+            RunMerger::new(&[path])
+                .unwrap()
+                .next_word()
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r24_many_runs_use_bounded_fan_in_and_clean_workspace() {
+        let dir = create_run_dir(std::env::temp_dir()).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..(MAX_MERGE_FAN_IN * MAX_MERGE_FAN_IN + 1) {
+            let path = dir.join(format!("run_{i}.bin"));
+            let mut map = AHashMap::new();
+            map.insert(b"shared".to_vec(), 1);
+            map.insert(format!("word_{:04}", i % 5).into_bytes(), 2);
+            write_run(&path, &map).unwrap();
+            paths.push(path);
+        }
+        let mut merger = RunMerger::new(&paths).unwrap();
+        assert!(merger.readers.len() <= MAX_MERGE_FAN_IN);
+        let workspace = merger._workspace.as_ref().unwrap().0.clone();
+        let mut out = Vec::new();
+        while let Some(word) = merger.next_word().unwrap() {
+            out.push(word);
+        }
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[0], (b"shared".to_vec(), paths.len() as u64));
+        assert_eq!(
+            out.iter().map(|(_, count)| count).sum::<u64>(),
+            paths.len() as u64 * 3
+        );
+        drop(merger);
+        assert!(!workspace.exists());
+        assert!(paths.iter().all(|p| p.exists()));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_run_write_merge_dedup() {

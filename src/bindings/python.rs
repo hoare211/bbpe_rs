@@ -6,6 +6,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 // 信号路径仍原样返回 signal handler 抛出的 PyErr。
 create_exception!(bbpe_tokenizer.bbpe_rs, TrainingCancelled, PyRuntimeError);
 use std::collections::HashSet;
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -424,12 +425,8 @@ impl PyJsonlFileReader {
         let mut schema_rules = Vec::new();
         for (_key, value) in schema.iter() {
             let (path, ty): (String, String) = value.extract()?;
-            let pointers: Vec<String> = path
-                .trim_matches('/')
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
+            let pointers = crate::reader::parse_dynamic_path(&path)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
             schema_rules.push((pointers, ty.to_lowercase()));
         }
 
@@ -526,28 +523,6 @@ fn is_main_thread(py: Python<'_>) -> bool {
 
 // ---------------- R6-1 P1：worker 线程 + 主线程信号泵 ----------------
 
-/// 与目标文件同目录的临时落盘路径。
-///
-/// 保证 `rename` 在同一文件系统内原子完成：采样先写 `.part` 暂存文件，
-/// 完整成功后才提交到目标路径。取消 / 采样失败 / 预检失败时目标文件
-/// **完全不被触碰**，用户已有的同名文件不会被截断成半截产物。
-fn staging_path(target: &std::path::Path) -> PathBuf {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let name = target
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "out".to_string());
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    dir.join(format!(".{name}.part.{}.{nanos}", std::process::id()))
-}
-
 /// 采样/预检/训练**整体**在 worker 内完成，主线程信号泵覆盖全流程。
 /// 临时样本文件的 `TempFileGuard` 是 worker 的局部变量，worker 结束时
 /// （成功 / 失败 / 取消）自动 drop —— 不依赖 `wait_cleanup()` 回压。
@@ -557,6 +532,7 @@ type TrainOutcome = (
     Arc<CorpusStats>,
     Option<SamplingMeta>, // 只在训练成功时据实写入 G1 出身信息
     bool,                 // precheck_skipped：可用内存读不到，需主线程告警
+    Instant,
 );
 
 /// 训练态整体 move 进 worker 线程；`inner` 为 `None` 表示「训练进行中」或
@@ -569,8 +545,8 @@ type TrainOutcome = (
 pub struct PyBBPETrainer {
     inner: Mutex<Option<BBPETrainer>>,
     cleanup: Mutex<Option<JoinHandle<TrainOutcome>>>,
-    trainer_config: TrainerConfig,
-    runtime_config: RuntimeConfig,
+    config: Mutex<(TrainerConfig, RuntimeConfig)>,
+    operation: Mutex<()>,
 }
 
 impl PyBBPETrainer {
@@ -583,10 +559,15 @@ impl PyBBPETrainer {
     }
 
     /// 等待上一次取消的后台释放完成；没有未完成任务时是 no-op。
-    fn join_cleanup(&self) {
-        if let Some(handle) = self.lock_cleanup().take() {
-            let _ = handle.join();
-        }
+    fn join_cleanup(&self, py: Python<'_>) {
+        py.detach(|| {
+            // 锁覆盖 join 和返回态析构：并发回压不能在清理完成前返回。
+            // 获取锁也必须释放 GIL，避免另一个 Python 调用持 GIL 等锁。
+            let mut cleanup = self.lock_cleanup();
+            if let Some(handle) = cleanup.take() {
+                drop(handle.join());
+            }
+        });
     }
 
     fn no_state_error() -> PyErr {
@@ -643,38 +624,673 @@ fn build_cancel_error(
 const INFERENCE_INTERRUPT_BYTES: usize = 1 << 20;
 const INFERENCE_INTERRUPT_IDS: usize = 200_000;
 
-/// 长推理任务的统一可中断执行器。
+thread_local! {
+    /// 当前线程是否正处于「等待长任务 + 泵信号」的循环内。
+    ///
+    /// Python 信号处理器在主线程执行，处理器里再次调用本库时若继续提交到
+    /// 执行器，就可能出现「外层任务占住 worker、内层任务排队等同一批 worker」
+    /// 的循环等待。命中该标记的嵌套调用一律退回原线程直执行。
+    static IN_INFERENCE_PUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn in_inference_pump() -> bool {
+    IN_INFERENCE_PUMP.with(|f| f.get())
+}
+
+/// RAII 守卫：任何返回路径（含异常传播）都会复位标记。
+struct PumpGuard;
+
+impl PumpGuard {
+    fn enter() -> Self {
+        IN_INFERENCE_PUMP.with(|f| f.set(true));
+        Self
+    }
+}
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        IN_INFERENCE_PUMP.with(|f| f.set(false));
+    }
+}
+
+/// 长推理任务的统一可中断执行器（S8）。
 ///
-/// - 短输入：`py.detach` 原路径，行为与 R4-16 完全一致。
-/// - 长输入：worker 线程执行纯 Rust 计算，主线程 20ms 信号泵释放 GIL；
-///   收到 SIGINT 时**立即返回原始异常**，worker 结果被丢弃（`JoinHandle`
-///   drop 即 detach）。
-///
-/// encode/decode 是纯函数、不修改任何共享状态、无 I/O，因此「取消 = 放弃
-/// 本次结果」是安全的；worker 不持有任何 Python 对象，进程退出不受影响。
-/// 这与 HF tokenizers `StreamingIter::drop → batch.cancel()` 的取舍一致。
-fn run_inference_interruptible<R, F>(py: Python<'_>, long_enough: bool, work: F) -> PyResult<R>
+/// - 短输入：`py.detach` 原路径，不碰执行器。
+/// - 长输入：提交到进程级有界执行器，worker 只跑纯 Rust 计算；主线程以
+///   「完成通知 + 20ms 超时」泵 Python 信号，等待期间释放 GIL。
+/// - 取消：保存原始 `PyErr` → 置 `CancelToken` → 等 worker 收拢 → 返回原异常。
+///   worker 不会被丢弃继续空转，返回前计算一定已经停止。
+/// - 重入：信号处理器内的嵌套调用由 [`IN_INFERENCE_PUMP`] 拦下，改走原线程
+///   直执行，从结构上避免「外层占住 worker、内层排队等同一批 worker」。
+fn run_inference_interruptible<R, F>(
+    py: Python<'_>,
+    long_enough: bool,
+    affinity: usize,
+    work: F,
+) -> PyResult<R>
 where
     R: Send + 'static,
-    F: FnOnce() -> PyResult<R> + Send + 'static,
+    F: FnOnce(&CancelToken) -> PyResult<R> + Send + 'static,
 {
-    if !long_enough {
-        return py.detach(work);
+    crate::inference_runtime::check_process().map_err(PyRuntimeError::new_err)?;
+    // 每次调用新建令牌：取消只对本次调用有效，绝不跨调用泄漏状态。
+    let token = Arc::new(CancelToken::new());
+
+    // 短任务，或「信号处理器内的重入调用」：原线程直执行，不入执行器。
+    // 重入调用无法再泵信号（外层正在泵），属于既定的降级语义。
+    if !long_enough || in_inference_pump() {
+        let token = token.clone();
+        return py.detach(move || work(&token));
     }
 
-    let handle = std::thread::spawn(work);
-    loop {
-        py.detach(|| std::thread::sleep(Duration::from_millis(20)));
-        if let Some(Err(e)) = Python::try_attach(|py| py.check_signals()) {
-            return Err(e);
-        }
-        if handle.is_finished() {
-            break;
+    // Receiver 不是 Sync，包一层 Mutex 才能进入 `py.detach` 的闭包；
+    // 每 20ms 一次加锁的成本相对编码工作可忽略。
+    let (tx, rx) = std::sync::mpsc::channel::<PyResult<R>>();
+    let rx = Arc::new(Mutex::new(rx));
+    // 长任务提交到进程级有界执行器：worker 常驻，因此其线程局部
+    // BPE_SCRATCH / CHUNK_MEMO 可跨调用复用（不再每次从零开始）。
+    let worker_token = token.clone();
+    let job: crate::bindings::inference_executor::Job = Box::new(move || {
+        // worker 只执行纯 Rust 计算与取消位检查，不接触任何 Python API。
+        let _ = tx.send(work(&worker_token));
+    });
+    let task = py
+        .detach(|| crate::bindings::inference_executor::submit_cancellable(affinity, job))
+        .map_err(PyRuntimeError::new_err)?;
+
+    #[cfg(feature = "bench-attribution")]
+    if DLPACK_SIGNAL_QUEUED.with(|v| v.replace(false)) {
+        assert!(
+            task.is_queued(),
+            "injection requires a confirmed queued task"
+        );
+        unsafe {
+            pyo3::ffi::PyErr_SetInterrupt();
         }
     }
-    handle
-        .join()
-        .map_err(|_| PyRuntimeError::new_err("推理线程发生 panic"))?
+
+    // 从这里到返回，本线程处于“泵循环内”：handler 重入的推理调用改走直执行。
+    let _pump = PumpGuard::enter();
+
+    // 主线程：完成通知 + 超时；超时拍上泵一次信号。任务完成即唤醒，
+    // 不会再出现「已完成却仍睡满 20ms」的等待。
+    let mut pending: Option<PyErr> = None;
+    loop {
+        // 关键：等待必须在释放 GIL 的状态下进行，否则 worker 之外的任何线程
+        // （包括 Python 信号处理器）都无法推进；返回后本线程重新持有 GIL。
+        let recv = py.detach(|| {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv_timeout(Duration::from_millis(20))
+        });
+        match recv {
+            Ok(result) => {
+                // 原始 Python 异常优先于 worker 的取消错误：用户看到的是
+                // KeyboardInterrupt/自定义异常，而不是内部 Cancelled。
+                if let Some(err) = pending {
+                    return Err(err);
+                }
+                return result;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if pending.is_none() {
+                    // 此刻持有 GIL，可直接检查信号（无需 attach）。
+                    if let Err(e) = py.check_signals() {
+                        // 置位后 worker 会在下一个检查点退出；这里继续等待收拢，
+                        // 不提前返回 —— 返回前必须保证本次计算已经停止。
+                        token.cancel(CancelReason::Signal);
+                        if py.detach(|| task.cancel_queued()) {
+                            return Err(e);
+                        }
+                        pending = Some(e);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(err) = pending {
+                    return Err(err);
+                }
+                return Err(PyRuntimeError::new_err(
+                    "推理任务异常退出（worker panic 或执行器已关闭）",
+                ));
+            }
+        }
+    }
+}
+
+// ---------- 绑定成本归因的对照入口（仅 bench-attribution 构建） ----------
+//
+// 这些入口不进入稳定 API：`bench-attribution` 会出现在 EXPERIMENTAL_FEATURES，
+// 安装态冒烟与发布门禁据此拒绝包含它们的产物。用途只有两个：
+//   1. 同一条调度/取消路径上“只返回长度”，用来剥离 Python 列表物化成本；
+//   2. 把已编码的 ID 缓存下来，单独测量物化本身。
+#[cfg(feature = "bench-attribution")]
+#[pyclass]
+pub struct BenchCachedIds {
+    ids: Vec<i32>,
+}
+
+/// 拥有连续 `i32` 的只读编码结果。
+///
+/// 用于避免把大批量 ID 物化成 Python `list[int]`：支持 `len()`、整数索引、
+/// `to_list()` 与 buffer protocol（`memoryview` / `numpy.frombuffer` 可零拷贝消费）。
+///
+/// 内存契约：
+/// - `ids` 在对象存活期间地址固定，不 push/resize/替换；
+/// - buffer view 通过 `Py_buffer.obj` 持有本对象强引用，因此 `shape`/`strides`
+///   的地址在 view 生命周期内始终有效；
+/// - 拒绝可写请求，不提供可变别名；
+/// - 仅支持一维、原生字节序的 `int32`，不是跨机器序列化格式。
+#[pyclass]
+pub struct TokenBuffer {
+    ids: Box<[i32]>,
+    shape: [isize; 1],
+    strides: [isize; 1],
+}
+
+impl TokenBuffer {
+    fn from_vec(ids: Vec<i32>) -> Self {
+        let n = ids.len() as isize;
+        Self {
+            ids: ids.into_boxed_slice(),
+            shape: [n],
+            strides: [std::mem::size_of::<i32>() as isize],
+        }
+    }
+}
+
+#[pymethods]
+impl TokenBuffer {
+    fn __len__(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn __getitem__(&self, idx: isize) -> PyResult<i32> {
+        let n = self.ids.len() as isize;
+        let i = if idx < 0 { idx + n } else { idx };
+        if i < 0 || i >= n {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "TokenBuffer 索引越界",
+            ));
+        }
+        Ok(self.ids[i as usize])
+    }
+
+    /// 显式物化成 Python 列表。
+    ///
+    /// **中断边界（既定限制）**：这是一次不可分割的批量转换，转换期间不响应
+    /// 信号。实测 1218 万 token 约 0.44s；分块“建子列表 + extend”只增加约 13%
+    /// 开销，但跨线程 SIGINT 在 C 调用内部仍会延迟到转换返回后才生效，因此
+    /// 分块并不能提供可信的提前中止，反而放大成本——故保持单次转换。
+    ///
+    /// 信号本身不会丢失：转换结束后会立即生效。编码阶段仍是可取消的，本限制
+    /// 仅作用于用户显式调用 `to_list()` 时。
+    fn to_list(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, &self.ids)?;
+        Ok(list.into_any().unbind())
+    }
+
+    /// 只读导出：一维、4 字节有符号整型、stride 4。
+    ///
+    /// 安全不变量见类型注释；这里只写不读，且不暴露任何可变路径。
+    unsafe fn __getbuffer__(
+        slf: PyRef<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::os::raw::c_int,
+    ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(pyo3::exceptions::PyBufferError::new_err("Py_buffer 为空"));
+        }
+        if flags & pyo3::ffi::PyBUF_WRITABLE != 0 {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "TokenBuffer 是只读的，不能请求可写 buffer",
+            ));
+        }
+
+        let n = slf.ids.len();
+        let data = slf.ids.as_ptr() as *mut std::ffi::c_void;
+        let shape = slf.shape.as_ptr() as *mut isize;
+        let strides = slf.strides.as_ptr() as *mut isize;
+        // 先取强引用再填字段：Py_buffer.obj 由 CPython 在 releasebuffer 时 DECREF。
+        let obj =
+            unsafe { pyo3::Bound::<PyAny>::from_borrowed_ptr(slf.py(), slf.as_ptr()).unbind() };
+
+        unsafe {
+            std::ptr::write_bytes(view, 0, 1);
+            (*view).buf = data;
+            (*view).obj = obj.into_ptr();
+            (*view).len = (n * std::mem::size_of::<i32>()) as isize;
+            (*view).readonly = 1;
+            (*view).itemsize = std::mem::size_of::<i32>() as isize;
+            if flags & pyo3::ffi::PyBUF_FORMAT != 0 {
+                (*view).format = c"i".as_ptr() as *mut std::os::raw::c_char;
+            }
+            (*view).ndim = 1;
+            if flags & pyo3::ffi::PyBUF_ND == pyo3::ffi::PyBUF_ND {
+                (*view).shape = shape;
+            }
+            if flags & pyo3::ffi::PyBUF_STRIDES == pyo3::ffi::PyBUF_STRIDES {
+                (*view).strides = strides;
+            }
+            (*view).suboffsets = std::ptr::null_mut();
+            (*view).internal = std::ptr::null_mut();
+        }
+        Ok(())
+    }
+
+    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {}
+}
+
+// ---------- 原生 DLPack（CPU，所有权转移） ----------
+//
+// 只用于 `encode_*_dlpack` 这类一次性交接入口：不保留只读视图，直接在编码结果
+// 上建立 `DLManagedTensor`，由 capsule 的 deleter 负责释放。因此消费者拿到的
+// Tensor 可写、且与原对象不再共享，不存在“只读 buffer 被改成可写别名”的问题。
+
+const DLPACK_DEVICE_CPU: i32 = 1;
+const DLPACK_CODE_INT: u8 = 0;
+
+#[repr(C)]
+struct DlDevice {
+    device_type: i32,
+    device_id: i32,
+}
+
+#[repr(C)]
+struct DlDataType {
+    code: u8,
+    bits: u8,
+    lanes: u16,
+}
+
+#[repr(C)]
+struct DlTensor {
+    data: *mut std::os::raw::c_void,
+    device: DlDevice,
+    ndim: i32,
+    dtype: DlDataType,
+    shape: *mut i64,
+    strides: *mut i64,
+    byte_offset: u64,
+}
+
+#[repr(C)]
+struct DlManagedTensor {
+    dl_tensor: DlTensor,
+    manager_ctx: *mut std::os::raw::c_void,
+    deleter: Option<unsafe extern "C" fn(*mut DlManagedTensor)>,
+}
+
+/// `managed` 必须是首字段：capsule 指针与 deleter 都依赖这一布局。
+/// 必须显式 `repr(C)`，否则 Rust 可重排字段，deleter 会读到错误的函数指针。
+#[repr(C)]
+struct DlpackOwner {
+    managed: DlManagedTensor,
+    ids: Vec<i32>,
+    shape: Box<[i64]>,
+    strides: Box<[i64]>,
+    versioned: DlManagedTensorVersioned,
+    released: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for DlpackOwner {
+    fn drop(&mut self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[repr(C)]
+struct DlVersion {
+    major: u32,
+    minor: u32,
+}
+
+#[repr(C)]
+struct DlManagedTensorVersioned {
+    version: DlVersion,
+    manager_ctx: *mut std::os::raw::c_void,
+    deleter: Option<unsafe extern "C" fn(*mut DlManagedTensorVersioned)>,
+    flags: u64,
+    dl_tensor: DlTensor,
+}
+
+unsafe extern "C" fn dlpack_versioned_deleter(ptr: *mut DlManagedTensorVersioned) {
+    if !ptr.is_null() {
+        let owner = unsafe { (*ptr).manager_ctx as *mut DlpackOwner };
+        if !owner.is_null() {
+            drop(unsafe { Box::from_raw(owner) });
+        }
+    }
+}
+
+#[cfg(feature = "bench-attribution")]
+thread_local! {
+    static DLPACK_FAIL_CAPSULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DLPACK_SIGNAL_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DLPACK_SIGNAL_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "bench-attribution")]
+#[pyfunction]
+fn _bench_dlpack_fault(fail_capsule: bool, signal_publication: bool) {
+    DLPACK_FAIL_CAPSULE.with(|v| v.set(fail_capsule));
+    DLPACK_SIGNAL_PUBLICATION.with(|v| v.set(signal_publication));
+}
+
+#[cfg(feature = "bench-attribution")]
+#[pyfunction]
+fn _bench_dlpack_layout() -> Vec<(&'static str, usize)> {
+    use std::mem::{offset_of, size_of};
+    vec![
+        ("DLDevice", size_of::<DlDevice>()),
+        ("DLDataType", size_of::<DlDataType>()),
+        ("DLTensor", size_of::<DlTensor>()),
+        ("DLManagedTensor", size_of::<DlManagedTensor>()),
+        (
+            "DLManagedTensorVersioned",
+            size_of::<DlManagedTensorVersioned>(),
+        ),
+        ("DLTensor.data", offset_of!(DlTensor, data)),
+        ("DLTensor.device", offset_of!(DlTensor, device)),
+        ("DLTensor.ndim", offset_of!(DlTensor, ndim)),
+        ("DLTensor.dtype", offset_of!(DlTensor, dtype)),
+        ("DLTensor.shape", offset_of!(DlTensor, shape)),
+        ("DLTensor.strides", offset_of!(DlTensor, strides)),
+        ("DLTensor.byte_offset", offset_of!(DlTensor, byte_offset)),
+        (
+            "DLManagedTensorVersioned.manager_ctx",
+            offset_of!(DlManagedTensorVersioned, manager_ctx),
+        ),
+        (
+            "DLManagedTensorVersioned.deleter",
+            offset_of!(DlManagedTensorVersioned, deleter),
+        ),
+        (
+            "DLManagedTensorVersioned.flags",
+            offset_of!(DlManagedTensorVersioned, flags),
+        ),
+        (
+            "DLManagedTensorVersioned.dl_tensor",
+            offset_of!(DlManagedTensorVersioned, dl_tensor),
+        ),
+    ]
+}
+
+#[cfg(feature = "bench-attribution")]
+#[pyfunction]
+fn _bench_dlpack_hold_workers(py: Python<'_>, hold: bool) -> PyResult<()> {
+    static GATE: std::sync::OnceLock<Arc<(Mutex<bool>, std::sync::Condvar)>> =
+        std::sync::OnceLock::new();
+    let gate = GATE.get_or_init(|| Arc::new((Mutex::new(false), std::sync::Condvar::new())));
+    if !hold {
+        *gate.0.lock().unwrap() = false;
+        gate.1.notify_all();
+        DLPACK_SIGNAL_QUEUED.with(|v| v.set(false));
+        return Ok(());
+    }
+    *gate.0.lock().unwrap() = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let n = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    for _ in 0..n {
+        let gate = gate.clone();
+        let tx = tx.clone();
+        crate::bindings::inference_executor::submit(
+            0,
+            Box::new(move || {
+                tx.send(()).unwrap();
+                let mut held = gate.0.lock().unwrap();
+                while *held {
+                    held = gate.1.wait(held).unwrap();
+                }
+            }),
+        )
+        .map_err(PyRuntimeError::new_err)?;
+    }
+    py.detach(move || -> PyResult<()> {
+        for _ in 0..n {
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        }
+        Ok(())
+    })?;
+    DLPACK_SIGNAL_QUEUED.with(|v| v.set(true));
+    Ok(())
+}
+
+#[pyclass(module = "bbpe_tokenizer.bbpe_rs")]
+pub struct DLPackTokens {
+    ids: Mutex<Option<Vec<i32>>>,
+    len: usize,
+    released: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DLPackTokens {
+    fn new(py: Python<'_>, ids: Vec<i32>) -> PyResult<Self> {
+        #[cfg(feature = "bench-attribution")]
+        if DLPACK_SIGNAL_PUBLICATION.with(|v| v.replace(false)) {
+            unsafe {
+                pyo3::ffi::PyErr_SetInterrupt();
+            }
+        }
+        py.check_signals()?;
+        Ok(Self {
+            len: ids.len(),
+            ids: Mutex::new(Some(ids)),
+            released: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+}
+
+#[pymethods]
+impl DLPackTokens {
+    fn __len__(&self) -> usize {
+        self.len
+    }
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        (1, 0)
+    }
+
+    #[pyo3(signature = (stream=None, *, max_version=None, dl_device=None, copy=None))]
+    fn __dlpack__(
+        &self,
+        py: Python<'_>,
+        stream: Option<Py<PyAny>>,
+        max_version: Option<(u32, u32)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        if stream.is_some() {
+            return Err(PyValueError::new_err("CPU export requires stream=None"));
+        }
+        if dl_device.is_some_and(|d| d != (1, 0)) {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "only CPU (1, 0) is supported",
+            ));
+        }
+        if copy == Some(true) {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "copy=True is unsupported; clone the consumed tensor",
+            ));
+        }
+        let mut guard = self
+            .ids
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("DLPack state poisoned"))?;
+        if guard.is_none() {
+            return Err(pyo3::exceptions::PyBufferError::new_err(
+                "DLPackTokens already consumed",
+            ));
+        }
+        ids_into_dlpack_capsule(
+            py,
+            &mut guard,
+            max_version.is_some_and(|v| v >= (1, 0)),
+            self.released.clone(),
+        )
+    }
+
+    fn _release_count(&self) -> usize {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+unsafe extern "C" fn dlpack_deleter(ptr: *mut DlManagedTensor) {
+    if ptr.is_null() {
+        return;
+    }
+    let owner = unsafe { (*ptr).manager_ctx as *mut DlpackOwner };
+    if !owner.is_null() {
+        // 语义：恢复 owner 的全部字段（含 ids），避免提前释放数据。
+        drop(unsafe { Box::from_raw(owner) });
+    }
+}
+
+/// capsule 未被消费就销毁时，按 DLPack 协议自己补一次 deleter。
+///
+/// 消费者成功接管后会先把 capsule 重命名为 `used_dltensor`；此时不能再释放，
+/// 否则与原 Tensor 形成双重释放。
+unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
+    if capsule.is_null() {
+        return;
+    }
+    let name = unsafe { pyo3::ffi::PyCapsule_GetName(capsule) };
+    if name.is_null() {
+        return;
+    }
+    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if bytes != b"dltensor" && bytes != b"dltensor_versioned" {
+        return;
+    }
+    let ptr = unsafe { pyo3::ffi::PyCapsule_GetPointer(capsule, name) };
+    if ptr.is_null() {
+        return;
+    }
+    if bytes == b"dltensor_versioned" {
+        unsafe { dlpack_versioned_deleter(ptr.cast()) };
+    } else {
+        unsafe { dlpack_deleter(ptr.cast()) };
+    }
+}
+
+fn ids_into_dlpack_capsule(
+    py: Python<'_>,
+    state: &mut Option<Vec<i32>>,
+    versioned: bool,
+    released: Arc<std::sync::atomic::AtomicUsize>,
+) -> PyResult<Py<PyAny>> {
+    let len = state.as_ref().unwrap().len() as i64;
+    let mut owner = Box::new(DlpackOwner {
+        managed: DlManagedTensor {
+            dl_tensor: DlTensor {
+                data: std::ptr::null_mut(),
+                device: DlDevice {
+                    device_type: DLPACK_DEVICE_CPU,
+                    device_id: 0,
+                },
+                ndim: 1,
+                dtype: DlDataType {
+                    code: DLPACK_CODE_INT,
+                    bits: 32,
+                    lanes: 1,
+                },
+                shape: std::ptr::null_mut(),
+                strides: std::ptr::null_mut(),
+                byte_offset: 0,
+            },
+            manager_ctx: std::ptr::null_mut(),
+            deleter: Some(dlpack_deleter),
+        },
+        ids: Vec::new(),
+        released,
+        shape: Box::new([len]),
+        strides: Box::new([1]),
+        versioned: DlManagedTensorVersioned {
+            version: DlVersion { major: 1, minor: 0 },
+            manager_ctx: std::ptr::null_mut(),
+            deleter: Some(dlpack_versioned_deleter),
+            flags: 0,
+            dl_tensor: DlTensor {
+                data: std::ptr::null_mut(),
+                device: DlDevice {
+                    device_type: 1,
+                    device_id: 0,
+                },
+                ndim: 1,
+                dtype: DlDataType {
+                    code: 0,
+                    bits: 32,
+                    lanes: 1,
+                },
+                shape: std::ptr::null_mut(),
+                strides: std::ptr::null_mut(),
+                byte_offset: 0,
+            },
+        },
+    });
+    owner.ids = state.take().unwrap();
+    // Box 落在堆上后地址固定，下面三个指针在整个交接期内有效。
+    owner.managed.dl_tensor.data = if owner.ids.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        owner.ids.as_ptr() as *mut std::os::raw::c_void
+    };
+    owner.managed.dl_tensor.shape = owner.shape.as_mut_ptr();
+    owner.managed.dl_tensor.strides = owner.strides.as_mut_ptr();
+    owner.managed.manager_ctx = (&mut *owner) as *mut DlpackOwner as *mut std::os::raw::c_void;
+
+    owner.versioned.manager_ctx = owner.managed.manager_ctx;
+    owner.versioned.dl_tensor.data = owner.managed.dl_tensor.data;
+    owner.versioned.dl_tensor.shape = owner.shape.as_mut_ptr();
+    owner.versioned.dl_tensor.strides = owner.strides.as_mut_ptr();
+    let raw = Box::into_raw(owner);
+    unsafe {
+        let (managed, name) = if versioned {
+            (
+                (&mut (*raw).versioned as *mut DlManagedTensorVersioned).cast(),
+                c"dltensor_versioned".as_ptr(),
+            )
+        } else {
+            (
+                (&mut (*raw).managed as *mut DlManagedTensor).cast(),
+                c"dltensor".as_ptr(),
+            )
+        };
+        #[cfg(feature = "bench-attribution")]
+        let fail = DLPACK_FAIL_CAPSULE.with(|v| v.replace(false));
+        #[cfg(not(feature = "bench-attribution"))]
+        let fail = false;
+        let capsule = if fail {
+            pyo3::exceptions::PyMemoryError::new_err("injected capsule allocation failure")
+                .restore(py);
+            std::ptr::null_mut()
+        } else {
+            pyo3::ffi::PyCapsule_New(managed, name, Some(dlpack_capsule_destructor))
+        };
+        if capsule.is_null() {
+            let mut owner = Box::from_raw(raw);
+            *state = Some(std::mem::take(&mut owner.ids));
+            return Err(PyErr::fetch(py));
+        }
+        Ok(Bound::from_owned_ptr(py, capsule).unbind())
+    }
+}
+
+#[cfg(feature = "bench-attribution")]
+#[pymethods]
+impl BenchCachedIds {
+    fn __len__(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// 只做 `&[i32]` → `list[int]`，不重新编码、不复制 ID 缓冲。
+    fn to_list(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, &self.ids)?;
+        Ok(list.into_any().unbind())
+    }
 }
 
 #[pymethods]
@@ -694,8 +1310,8 @@ impl PyBBPETrainer {
         Ok(Self {
             inner: Mutex::new(Some(inner)),
             cleanup: Mutex::new(None),
-            trainer_config: tc,
-            runtime_config: rt,
+            config: Mutex::new((tc, rt)),
+            operation: Mutex::new(()),
         })
     }
 
@@ -707,7 +1323,7 @@ impl PyBBPETrainer {
     ///   ① 其它 Python 线程能推进（m10 已闭环）；
     ///   ② Ctrl+C / token / timeout 在**采样预读阶段**同样生效，
     ///      `sample_lines_cancel` 每 4096 行检查令牌，底层真的停下；
-    ///   ③ 取消不 join worker，异常立即返回，大训练态在后台释放。
+    ///   ③ 取消不 join worker，异常立即返回，后续回压在无 GIL 下释放训练态。
     ///
     /// P3：`sample_rate` / `sample_seed` / `max_bytes` / `heldout_rate` /
     /// `heldout_seed` / `heldout_out` / `sample_out` 复用 CLI 的
@@ -736,13 +1352,35 @@ impl PyBBPETrainer {
         heldout_out: Option<String>,
         sample_out: Option<String>,
     ) -> PyResult<Py<PyDict>> {
-        if let Some(t) = timeout {
-            if !t.is_finite() || t <= 0.0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "timeout 必须是 > 0 的有限秒数",
-                ));
+        let _operation = self.operation.try_lock().map_err(|_| {
+            PyRuntimeError::new_err("训练正在进行，不能同时启动另一轮训练或 reset()")
+        })?;
+        // R08（2026-11-20 评审）：timeout 的**所有**失败形态必须在这里（还没有
+        // 取走训练态、没有 spawn worker 之前）变成普通参数错误。
+        // 原实现只校验"有限且 > 0"，`timeout=1e300` 能通过，随后在 worker 启动
+        // 之后才 `Duration::from_secs_f64` panic —— panic 会丢弃 join handle，
+        // 后台大训练态失去 `wait_cleanup()` 的回压追踪。`Instant` 的加法同样
+        // 可能在超大值上溢出，故用 `checked_add`。
+        let deadline: Option<Instant> = match timeout {
+            None => None,
+            Some(t) => {
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "timeout 必须是 > 0 的有限秒数",
+                    ));
+                }
+                let dur = Duration::try_from_secs_f64(t).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "timeout={t} 超出可表示范围（Duration 上限约 1.8e19 秒）"
+                    ))
+                })?;
+                Some(Instant::now().checked_add(dur).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "timeout={t} 秒太大，超出平台 Instant 的可表示范围"
+                    ))
+                })?)
             }
-        }
+        };
         if let Some(rate) = sample_rate {
             if !rate.is_finite() || !(0.0 < rate && rate <= 1.0) {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -776,7 +1414,7 @@ impl PyBBPETrainer {
         }
 
         // 回压：等上一次取消的后台释放结束，避免旧/新训练态同时占内存。
-        self.join_cleanup();
+        self.join_cleanup(py);
 
         let reader_owned = match &reader {
             PyReaderInput::Text(r) => r.inner.clone(),
@@ -826,6 +1464,7 @@ impl PyBBPETrainer {
             let mut sampling_meta: Option<SamplingMeta> = None;
             let mut active_reader = reader_owned.clone();
             let mut precheck_skipped = false;
+            let mut pending_outputs: Vec<(TempFileGuard, PathBuf)> = Vec::new();
 
             let prep: Result<(), BbpeError> = (|| {
                 if let Some(rate) = sample_rate {
@@ -835,10 +1474,13 @@ impl PyBBPETrainer {
                     // rename 提交**。取消 / IO 错误 / 预检失败都不会把用户已有的
                     // sample_out / heldout_out 截断成半截产物。
                     let train_target: Option<PathBuf> = sample_out.as_deref().map(PathBuf::from);
-                    let train_staging = match &train_target {
-                        Some(t) => staging_path(t),
-                        None => temp_path("bbpe_py_sample", ".jsonl"),
-                    };
+                    let destination = train_target
+                        .clone()
+                        .unwrap_or_else(|| temp_path("bbpe_py_sample", ".jsonl"));
+                    let (train_file, train_staging) =
+                        crate::tokenizer::create_staging_file(destination.to_str().ok_or_else(
+                            || BbpeError::InvalidModelFormat("采样路径不是 UTF-8".into()),
+                        )?)?;
                     let mut train_guard = Some(TempFileGuard::new(train_staging.clone()));
                     if train_target.is_none() {
                         *temp_sample_path_worker
@@ -851,15 +1493,21 @@ impl PyBBPETrainer {
                     } else {
                         None
                     };
-                    let held_staging = held_target.as_ref().map(|t| staging_path(t));
-                    let mut held_guard = held_staging.clone().map(TempFileGuard::new);
+                    let held_file = held_target
+                        .as_ref()
+                        .map(|t| {
+                            crate::tokenizer::create_staging_file(t.to_str().ok_or_else(|| {
+                                BbpeError::InvalidModelFormat("采样路径不是 UTF-8".into())
+                            })?)
+                        })
+                        .transpose()?;
+                    let mut held_guard = held_file
+                        .as_ref()
+                        .map(|(_, p)| TempFileGuard::new(p.clone()));
 
                     let mut input = BufReader::with_capacity(1 << 20, File::open(&src)?);
-                    let mut out = BufWriter::with_capacity(1 << 20, File::create(&train_staging)?);
-                    let mut held_w = match &held_staging {
-                        Some(p) => Some(BufWriter::with_capacity(1 << 20, File::create(p)?)),
-                        None => None,
-                    };
+                    let mut out = BufWriter::with_capacity(1 << 20, train_file);
+                    let mut held_w = held_file.map(|(f, _)| BufWriter::with_capacity(1 << 20, f));
                     let s = sample_lines_cancel(
                         &mut input,
                         &mut out,
@@ -884,41 +1532,53 @@ impl PyBBPETrainer {
                             BbpeError::IoError(e)
                         }
                     })?;
+                    // flush 只进内核缓冲区；sync_all 才把数据交给存储层，
+                    // 与 CLI 路径同一提交语义（D02：rename 前必须已落盘）。
                     out.flush()?;
+                    out.get_ref().sync_all()?;
                     drop(out);
                     if let Some(w) = held_w.as_mut() {
                         w.flush()?;
+                        w.get_ref().sync_all()?;
                     }
                     drop(held_w);
 
-                    // 采样完整成功：原子提交到用户指定路径
-                    let committed_train: PathBuf = match train_target.as_ref() {
-                        Some(target) => {
-                            let g = train_guard.take().expect("staging guard 必然存在");
-                            let p = g.keep();
-                            if let Err(e) = std::fs::rename(&p, target) {
-                                let _ = std::fs::remove_file(&p);
-                                return Err(BbpeError::IoError(e));
-                            }
-                            target.clone()
-                        }
-                        None => {
-                            // 自动临时文件：守卫保留到 worker 结束再删除
-                            sample_guard = train_guard.take();
-                            train_staging.clone()
-                        }
-                    };
-                    if let Some(target) = held_target.as_ref() {
-                        let g = held_guard.take().expect("held-out staging guard 必然存在");
-                        let p = g.keep();
-                        if let Err(e) = std::fs::rename(&p, target) {
-                            let _ = std::fs::remove_file(&p);
-                            return Err(BbpeError::IoError(e));
-                        }
+                    // 提交后训练必须读**目标路径**：暂存路径在 rename 后已不存在。
+                    let train_reader_path = train_target
+                        .clone()
+                        .unwrap_or_else(|| train_staging.clone());
+                    if let Some(target) = train_target {
+                        pending_outputs.push((train_guard.take().unwrap(), target));
+                    } else {
+                        sample_guard = train_guard.take();
+                    }
+                    if let Some(target) = held_target {
+                        pending_outputs.push((held_guard.take().unwrap(), target));
                     }
 
-                    active_reader =
-                        reader_owned.with_filepath(committed_train.to_string_lossy().into_owned());
+                    // D02：采样**完整成功后**立即提交（逐文件原子替换），与 CLI 同一契约。
+                    //   ① 采样阶段取消/失败：目标文件不变（暂存文件由守卫清理）；
+                    //   ② 训练阶段失败/取消：已提交的完整样本保留（它们是采样产物，
+                    //      不应因后续训练失败而丢失）。
+                    // 多文件之间不是联合事务，部分提交状态写进错误信息。
+                    for (idx, (guard, target)) in pending_outputs.iter().enumerate() {
+                        let staging = guard.path().expect("待提交输出的暂存守卫必须持有路径");
+                        if let Err(e) = std::fs::rename(staging, target) {
+                            return Err(BbpeError::IoError(std::io::Error::other(format!(
+                                "采样输出提交失败（{}: {}）；已提交 {}/{} 个文件，\
+                                 其余暂存文件将清理。部分提交的新旧采样文件不要混用：\
+                                 请重新运行采样并成对重跑训练",
+                                target.display(),
+                                e,
+                                idx,
+                                pending_outputs.len()
+                            ))));
+                        }
+                    }
+                    pending_outputs.clear();
+
+                    active_reader = reader_owned
+                        .with_filepath(train_reader_path.to_string_lossy().into_owned());
                     sampling_meta = Some(SamplingMeta {
                         rate,
                         seed: sample_seed,
@@ -971,11 +1631,18 @@ impl PyBBPETrainer {
             // 守卫是 worker 局部变量：worker 结束（含取消路径）即清理临时
             // 样本，不需要主线程 join，也不依赖 wait_cleanup()。
             drop(sample_guard);
-            (result, trainer, stats, sampling_meta, precheck_skipped)
+            (
+                result,
+                trainer,
+                stats,
+                sampling_meta,
+                precheck_skipped,
+                Instant::now(),
+            )
         });
 
         let started = Instant::now();
-        let deadline = timeout.map(|secs| started + Duration::from_secs_f64(secs));
+        // deadline 已在参数校验阶段算好（含溢出检查），此处只使用
         let mut signal_err: Option<PyErr> = None;
         loop {
             py.detach(|| std::thread::sleep(Duration::from_millis(20)));
@@ -992,7 +1659,7 @@ impl PyBBPETrainer {
                 None => token.cancel(CancelReason::Signal),
             }
             if let Some(d) = deadline {
-                if Instant::now() >= d {
+                if !handle.is_finished() && Instant::now() >= d {
                     token.cancel(CancelReason::Timeout);
                 }
             }
@@ -1002,8 +1669,8 @@ impl PyBBPETrainer {
         }
 
         if !handle.is_finished() {
-            // 取消路径：detach worker，主线程立即返回；worker 继续按自己的
-            // 栈顺序 drop 训练态。句柄留给 wait_cleanup() 回填压。
+            // 取消路径：主线程立即返回；worker 继续收拢，返回态保留在句柄中。
+            // wait_cleanup() 在无 GIL 下 join 并释放返回的训练态。
             *self.lock_cleanup() = Some(handle);
             // 兜底清理临时样本：进程可能在 worker drop 守卫之前就退出。
             if let Some(p) = temp_sample_path
@@ -1022,9 +1689,23 @@ impl PyBBPETrainer {
             ));
         }
 
-        let (result, trained, stats_back, sampling_meta, precheck_skipped) = handle
+        let (result, trained, stats_back, sampling_meta, precheck_skipped, finished) = handle
             .join()
             .map_err(|_| PyRuntimeError::new_err("训练线程发生 panic，训练已中止"))?;
+
+        if deadline.is_some_and(|d| finished >= d) {
+            token.cancel(CancelReason::Timeout);
+        }
+        if token.is_cancelled() {
+            py.detach(move || drop(trained));
+            return Err(build_cancel_error(
+                py,
+                signal_err,
+                &token,
+                &stats_main,
+                started,
+            ));
+        }
 
         if precheck_skipped {
             warn_python(
@@ -1035,6 +1716,7 @@ impl PyBBPETrainer {
 
         match result {
             Ok(()) => {
+                // 采样输出已在采样完成时提交（见 prep 内）；这里只处理训练成功后的状态。
                 let mut trained = trained;
                 // Python 绑定属核心（v2 剖面，规范 §9.1），标记 profile（G1）
                 trained.state.meta_mut().profile = Some("v2".to_string());
@@ -1063,6 +1745,7 @@ impl PyBBPETrainer {
             Err(e) => {
                 if matches!(e, BbpeError::Cancelled { .. }) {
                     // 取消即丢弃：状态槽保持 None，物理上无半截模型可保存。
+                    py.detach(move || drop(trained));
                     return Err(build_cancel_error(
                         py,
                         signal_err,
@@ -1100,13 +1783,17 @@ impl PyBBPETrainer {
         let mut guard = self.lock_inner();
         let trainer = guard.as_mut().ok_or_else(Self::no_state_error)?;
         trainer.set_pre_tokenizer(pre_tokenizer.inner.clone());
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = (
+            trainer.trainer_config.clone(),
+            trainer.runtime_config.clone(),
+        );
         Ok(())
     }
 
     /// 等待上一次取消的后台内存释放完成。从未取消时是 no-op；
     /// `train()` / `reset()` 会隐式调用它做回压，也可显式调用。
-    pub fn wait_cleanup(&self) {
-        self.join_cleanup();
+    pub fn wait_cleanup(&self, py: Python<'_>) {
+        self.join_cleanup(py);
     }
 
     /// 回到"未训练"状态，使其可再次训练（见 [`train`] 的幂等性说明）。
@@ -1114,15 +1801,22 @@ impl PyBBPETrainer {
     /// B4：`BbpeError::AlreadyTrained` 的处置文案写的是"新建一个 trainer；或
     /// 显式调用 `reset()`"，而 Python 恰恰是 A1 最自然的触发路径（Notebook 里
     /// 换个语料重训）。取消后训练态已丢弃，本方法依构造时的 config 重建。
-    pub fn reset(&self) {
-        self.join_cleanup();
-        *self.lock_inner() = None;
-        if let Ok(fresh) = BBPETrainer::new(
-            self.trainer_config.clone(),
-            Some(self.runtime_config.clone()),
-        ) {
-            *self.lock_inner() = Some(fresh);
-        }
+    pub fn reset(&self, py: Python<'_>) -> PyResult<()> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("训练正在进行，不能调用 reset()"))?;
+        self.join_cleanup(py);
+        let mut guard = self.lock_inner();
+        let (trainer_config, runtime_config) = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let fresh = BBPETrainer::new(trainer_config, Some(runtime_config))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        *guard = Some(fresh);
+        Ok(())
     }
 
     /// 当前是否已训练过（`merges` 非空）。供调用方在复用 trainer 前自查，
@@ -1137,6 +1831,57 @@ pub struct PyBBPETokenizer {
     // R6-1：长编码/解码要交给 worker 线程，Arc 让「共享模型」零拷贝；
     // 其余方法经 Deref 使用，行为不变。
     inner: Arc<BBPETokenizer>,
+}
+
+impl PyBBPETokenizer {
+    /// 实例地址先哈希，避免对齐低位令全部模型落到同一亲和槽。
+    #[inline]
+    fn affinity(&self) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (Arc::as_ptr(&self.inner) as usize).hash(&mut hasher);
+        hasher.finish() as usize
+    }
+
+    /// 缓冲区编码的唯一实现：与列表接口共用调度、取消与长任务判定。
+    ///
+    /// worker 只产出 `Vec<i32>`；只有在任务成功收拢后，才由持有解释器访问权的
+    /// 线程把所有权交给 [`TokenBuffer`]。取消或失败不会返回部分 buffer。
+    fn encode_ids_impl(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<Vec<i32>> {
+        let owned_text = text.to_string();
+        let inner = self.inner.clone();
+        run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                match num_threads {
+                    Some(n) if n > 1 => inner.encode_ordinary_parallel_checked_cancel(
+                        &owned_text,
+                        Some(n),
+                        Some(cancel),
+                    ),
+                    _ => inner.encode_ordinary_checked_cancel(&owned_text, Some(cancel)),
+                }
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            },
+        )
+    }
+
+    fn encode_buffer_impl(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<TokenBuffer> {
+        let ids = self.encode_ids_impl(py, text, num_threads)?;
+        Ok(TokenBuffer::from_vec(ids))
+    }
 }
 
 #[pymethods]
@@ -1162,7 +1907,7 @@ impl PyBBPETokenizer {
         // 默认没有安装 tracing subscriber（除非显式调用 init_rust_logger），
         // 用户会在"用错 pattern 分词"的情况下毫无察觉 —— 这正是契约要消灭的 Q2。
         // 这里用 `warnings.warn` 兜底，保证任何情况下都会出现在 stderr。
-        if inner.state.legacy_pattern_fallback {
+        if inner.state().legacy_pattern_fallback {
             let msg = format!(
                 "bbpe_tokenizer.BBPETokenizer: 模型 {filepath} 缺少 pre_tokenizer_pattern\
                  （v0 旧格式），已回退 DEFAULT_PATTERN。若该模型训练时使用了自定义 pattern，\
@@ -1192,14 +1937,18 @@ impl PyBBPETokenizer {
         let owned_text = text.to_string();
         let owned_special = allowed_special.unwrap_or_default();
         let inner = self.inner.clone();
-        let rust_encoding =
-            run_inference_interruptible(py, text.len() >= INFERENCE_INTERRUPT_BYTES, move || {
+        let rust_encoding = run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
                 // A3：与 encode_parallel 共用同一判定逻辑，不重复实现
                 let (set, allow_all) = resolve_allowed_special(Some(&owned_special));
                 inner
-                    .encode_checked(&owned_text, &set, allow_all)
+                    .encode_checked_cancel(&owned_text, &set, allow_all, Some(cancel))
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-            })?;
+            },
+        )?;
         Ok(rust_encoding.into())
     }
 
@@ -1213,11 +1962,16 @@ impl PyBBPETokenizer {
     pub fn encode_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<Vec<i32>> {
         let owned_text = text.to_string();
         let inner = self.inner.clone();
-        run_inference_interruptible(py, text.len() >= INFERENCE_INTERRUPT_BYTES, move || {
-            inner
-                .encode_ordinary_checked(&owned_text)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        })
+        run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                inner
+                    .encode_ordinary_checked_cancel(&owned_text, Some(cancel))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            },
+        )
     }
 
     /// P3 新增：多线程全功能并行编码 (专门用于超长文本)
@@ -1232,14 +1986,24 @@ impl PyBBPETokenizer {
         let owned_text = text.to_string();
         let owned_special = allowed_special.unwrap_or_default();
         let inner = self.inner.clone();
-        let rust_encoding =
-            run_inference_interruptible(py, text.len() >= INFERENCE_INTERRUPT_BYTES, move || {
+        let rust_encoding = run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
                 // A3：与 encode 共用判定，避免 m7 那类分叉回归
                 let (set, allow_all) = resolve_allowed_special(Some(&owned_special));
                 inner
-                    .encode_parallel_checked(&owned_text, &set, allow_all, num_threads)
+                    .encode_parallel_checked_cancel(
+                        &owned_text,
+                        &set,
+                        allow_all,
+                        num_threads,
+                        Some(cancel),
+                    )
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-            })?;
+            },
+        )?;
         Ok(rust_encoding.into())
     }
 
@@ -1255,20 +2019,135 @@ impl PyBBPETokenizer {
     ) -> PyResult<Vec<i32>> {
         let owned_text = text.to_string();
         let inner = self.inner.clone();
-        run_inference_interruptible(py, text.len() >= INFERENCE_INTERRUPT_BYTES, move || {
-            inner
-                .encode_ordinary_parallel_checked(&owned_text, num_threads)
+        run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                inner
+                    .encode_ordinary_parallel_checked_cancel(&owned_text, num_threads, Some(cancel))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            },
+        )
+    }
+
+    /// 归因专用：与 `encode_ordinary[_parallel]` 走完全相同的调度与取消路径，
+    /// 但只返回长度，跳过 `Vec<i32>` → `list[int]` 的物化。
+    #[cfg(feature = "bench-attribution")]
+    #[pyo3(signature = (text, num_threads=None))]
+    pub fn _bench_encode_count(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<usize> {
+        let owned_text = text.to_string();
+        let inner = self.inner.clone();
+        run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                let ids = match num_threads {
+                    Some(n) if n > 1 => inner.encode_ordinary_parallel_checked_cancel(
+                        &owned_text,
+                        Some(n),
+                        Some(cancel),
+                    ),
+                    _ => inner.encode_ordinary_checked_cancel(&owned_text, Some(cancel)),
+                }
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                Ok(ids.len())
+            },
+        )
+    }
+
+    /// 极速编码，返回只读连续缓冲区而不是 `list[int]`。
+    ///
+    /// 与 [`Self::encode_ordinary`] 走同一条严格、可取消的路径，区别只在结果表示：
+    /// 大批量结果不再物化成 Python 整数对象，可用 `memoryview(result)` 或
+    /// `numpy.frombuffer(result, dtype=numpy.int32)` 零拷贝消费。
+    ///
+    /// 索引只支持整数（含负索引），不支持切片；需要 Python 列表时调用 `to_list()`。
+    #[pyo3(signature = (text))]
+    pub fn encode_ordinary_buffer(&self, py: Python<'_>, text: &str) -> PyResult<TokenBuffer> {
+        self.encode_buffer_impl(py, text, None)
+    }
+
+    /// [`Self::encode_ordinary_parallel`] 的缓冲区版本。
+    #[pyo3(signature = (text, num_threads=None))]
+    pub fn encode_ordinary_parallel_buffer(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<TokenBuffer> {
+        self.encode_buffer_impl(py, text, num_threads)
+    }
+
+    /// 原生 DLPack：把编码结果的所有权直接交给消费者，不经过 NumPy。
+    ///
+    /// 返回单次消费的 DLPack 协议对象；接管后 Tensor 可写且无 producer 别名。
+    #[pyo3(signature = (text))]
+    pub fn encode_ordinary_dlpack(&self, py: Python<'_>, text: &str) -> PyResult<DLPackTokens> {
+        let ids = self.encode_ids_impl(py, text, None)?;
+        DLPackTokens::new(py, ids)
+    }
+
+    /// [`Self::encode_ordinary_parallel`] 的 DLPack 版本。
+    #[pyo3(signature = (text, num_threads=None))]
+    pub fn encode_ordinary_parallel_dlpack(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<DLPackTokens> {
+        let ids = self.encode_ordinary_parallel(py, text, num_threads)?;
+        DLPackTokens::new(py, ids)
+    }
+
+    /// 归因专用：编码一次并把 ID 缓冲缓存下来，供随后重复测量纯物化成本。
+    #[cfg(feature = "bench-attribution")]
+    #[pyo3(signature = (text, num_threads=None))]
+    pub fn _bench_cache_ids(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<BenchCachedIds> {
+        let owned_text = text.to_string();
+        let inner = self.inner.clone();
+        let ids = run_inference_interruptible(
+            py,
+            text.len() >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                match num_threads {
+                    Some(n) if n > 1 => inner.encode_ordinary_parallel_checked_cancel(
+                        &owned_text,
+                        Some(n),
+                        Some(cancel),
+                    ),
+                    _ => inner.encode_ordinary_checked_cancel(&owned_text, Some(cancel)),
+                }
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        })
+            },
+        )?;
+        Ok(BenchCachedIds { ids })
     }
 
     pub fn decode(&self, py: Python<'_>, ids: Vec<i32>) -> PyResult<String> {
         let inner = self.inner.clone();
-        run_inference_interruptible(py, ids.len() >= INFERENCE_INTERRUPT_IDS, move || {
-            inner
-                .decode(&ids)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-        })
+        run_inference_interruptible(
+            py,
+            ids.len() >= INFERENCE_INTERRUPT_IDS,
+            self.affinity(),
+            move |cancel| {
+                inner
+                    .decode_cancel(&ids, Some(cancel))
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+            },
+        )
     }
 
     /// 获取某个 Token ID 的 (provides, hangs) 属性
@@ -1328,14 +2207,22 @@ impl PyBBPETokenizer {
     ) -> PyResult<Vec<Vec<i32>>> {
         let total: usize = texts.iter().map(|t| t.len()).sum();
         let inner = self.inner.clone();
-        run_inference_interruptible(py, total >= INFERENCE_INTERRUPT_BYTES, move || {
-            use rayon::prelude::*;
-            texts
-                .par_iter()
-                .map(|t| inner.encode_ordinary_checked(t))
-                .collect::<Result<Vec<_>, _>>()
+        run_inference_interruptible(
+            py,
+            total >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                use rayon::prelude::*;
+                crate::pool_cache::with_default_pool(|| {
+                    texts
+                        .par_iter()
+                        .map(|t| inner.encode_ordinary_checked_cancel(t, Some(cancel)))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(PyRuntimeError::new_err)?
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        })
+            },
+        )
     }
 
     /// 返回按 merges 数 `k` 截断的**新**分词器（等价于 CLI `bbpe cut`，零重训）。
@@ -1374,7 +2261,7 @@ impl PyBBPETokenizer {
     /// 等价于 CLI `bbpe inspect --validate-only`。
     pub fn validate(&self) -> PyResult<()> {
         self.inner
-            .state
+            .state()
             .validate()
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
@@ -1384,25 +2271,25 @@ impl PyBBPETokenizer {
     /// 词表项数（`256` 基础字节 + merges + special_tokens）。
     #[getter]
     fn vocab_size(&self) -> usize {
-        self.inner.state.vocab.len()
+        self.inner.state().vocab.len()
     }
 
     /// 本模型文件里**实际生效**的预分词正则（不是训练配置的推测值）。
     #[getter]
     fn pattern(&self) -> String {
-        self.inner.state.pre_tokenizer_pattern.clone()
+        self.inner.state().pre_tokenizer_pattern.clone()
     }
 
     /// 文件声明的 `format`（v0 旧格式 ⟹ `None`）。
     #[getter]
     fn format(&self) -> Option<String> {
-        self.inner.state.format.clone()
+        self.inner.state().format.clone()
     }
 
     /// 文件声明的 `format_version`（v0 旧格式 ⟹ `None`）。
     #[getter]
     fn format_version(&self) -> Option<u32> {
-        self.inner.state.format_version
+        self.inner.state().format_version
     }
 
     /// `meta` 块（corpus / sampling / train / eval）转 dict；文件无 meta 时返回 `None`。
@@ -1410,7 +2297,7 @@ impl PyBBPETokenizer {
     /// 此前 Python 只能靠 CLI `inspect` 看这些信息 —— 而"训练用了多少行、
     /// 跳过多少、从哪个规模截断的"恰恰是复现与审计最需要盯的字段。
     fn meta<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let Some(meta) = self.inner.state.meta.as_ref() else {
+        let Some(meta) = self.inner.state().meta.as_ref() else {
             return Ok(None);
         };
         let value =
@@ -1442,7 +2329,7 @@ impl PyBBPETokenizer {
         at: Option<Vec<usize>>,
     ) -> PyResult<Py<PyDict>> {
         let at = at.unwrap_or_else(|| DEFAULT_AT.to_vec());
-        let report = compare_states(&self.inner.state, &other.inner.state, &at);
+        let report = compare_states(self.inner.state(), other.inner.state(), &at);
         report_to_py(py, &report)
     }
 }
@@ -1605,6 +2492,9 @@ fn py_compare_models(
 /// 何时需要它：要把同一份样本训多个模型，或做"rate₁ ⊆ rate₂"的嵌套对照。
 /// 日常训练不必用 —— `BBPETrainer.train(sample_rate=...)` 已内建采样。
 ///
+/// 输出先写同目录独占暂存，完整写入并同步后逐文件原子替换。准备/采样失败不改
+/// 已有输出；多输出不是联合事务，提交中途失败会报告已提交路径并清理其余暂存。
+///
 /// 前置校验与 CLI **逐条一致**（R4-22 输入/输出别名防护、区间检查、
 /// `heldout_rate > 0` 必须同时给 `heldout_out`），因为这些条件一旦漏检，
 /// 后果是"边读边写同一个文件"或"命中行被静默丢弃"，事后无法补救。
@@ -1614,6 +2504,9 @@ fn py_compare_models(
     signature = (input_path, train_out, *, rate, seed=42, max_bytes=None,
                  heldout_rate=0.0, heldout_seed=43, heldout_out=None)
 )]
+// 与 `BBPETrainer::train` 同理：Python kwargs 必须扁平展开，拆结构体只会让
+// 调用方别扭。9 个参数 = 路径 3 + 采样 5 + 纯 Python 侧 `py`。
+#[allow(clippy::too_many_arguments)]
 fn py_sample_lines(
     py: Python<'_>,
     input_path: &str,
@@ -1659,15 +2552,21 @@ fn py_sample_lines(
     let owned_train = train_out.to_string();
     let owned_held = heldout_out.map(|s| s.to_string());
     let stats = py
-        .detach(move || -> std::io::Result<_> {
+        .detach(move || -> Result<_, BbpeError> {
             ensure_parent(&owned_train)?;
             let fin = File::open(&owned_input)?;
             let mut reader = BufReader::with_capacity(1 << 20, fin);
-            let mut train_w = BufWriter::with_capacity(1 << 20, File::create(&owned_train)?);
+            let (train_file, train_stage) = crate::tokenizer::create_staging_file(&owned_train)?;
+            let mut staged = vec![(PathBuf::from(&owned_train), train_stage.clone())];
+            let mut guards = vec![TempFileGuard::new(train_stage)];
+            let mut train_w = BufWriter::with_capacity(1 << 20, train_file);
             let mut held_w = match owned_held.as_deref() {
                 Some(p) => {
                     ensure_parent(p)?;
-                    Some(BufWriter::with_capacity(1 << 20, File::create(p)?))
+                    let (file, staging) = crate::tokenizer::create_staging_file(p)?;
+                    guards.push(TempFileGuard::new(staging.clone()));
+                    staged.push((PathBuf::from(p), staging));
+                    Some(BufWriter::with_capacity(1 << 20, file))
                 }
                 None => None,
             };
@@ -1684,8 +2583,27 @@ fn py_sample_lines(
                 },
             )?;
             train_w.flush()?;
+            train_w.get_ref().sync_all()?;
             if let Some(w) = held_w.as_mut() {
                 w.flush()?;
+                w.get_ref().sync_all()?;
+            }
+            drop(train_w);
+            drop(held_w);
+            for (idx, (target, staging)) in staged.iter().enumerate() {
+                if let Err(error) = std::fs::rename(staging, target) {
+                    let committed: Vec<_> = staged[..idx]
+                        .iter()
+                        .map(|(path, _)| path.display().to_string())
+                        .collect();
+                    return Err(BbpeError::IoError(std::io::Error::other(format!(
+                        "提交采样输出失败（{}: {}）；已提交文件 {:?}；其余暂存文件将清理。\
+                         多输出不是联合事务，请重新运行采样，不要混用新旧文件",
+                        target.display(),
+                        error,
+                        committed
+                    ))));
+                }
             }
             Ok(s)
         })
@@ -1710,6 +2628,15 @@ fn init_rust_logger() {
         .try_init(); // 使用 try_init 避免重复调用时 panic
 }
 
+/// S8 §6.7：best-effort 关闭推理执行器（worker 是常驻线程）。
+///
+/// 返回值表示关闭前是否确实存在执行器；不保证 worker 立即退出，
+/// 它们会在空闲超时点检查标志。进程退出不依赖本函数。
+#[pyfunction]
+fn shutdown_inference_executor() -> bool {
+    crate::bindings::inference_executor::shutdown()
+}
+
 #[pymodule]
 fn bbpe_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPatternFlavor>()?;
@@ -1730,6 +2657,27 @@ fn bbpe_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_sample_lines, m)?)?;
     // 合并序列对照（等价 CLI `bbpe compare`）
     m.add_function(wrap_pyfunction!(py_compare_models, m)?)?;
+    // S8 §6.7：常驻 worker 的 best-effort 关闭；登记 atexit 只做“提示退出”，
+    // 不作为正确性前提（进程退出本身即可回收）。
+    m.add_function(wrap_pyfunction!(shutdown_inference_executor, m)?)?;
+    // 只读连续缓冲区：正式 API，可与 memoryview / NumPy 零拷贝对接。
+    m.add_class::<TokenBuffer>()?;
+    m.add_class::<DLPackTokens>()?;
+    #[cfg(feature = "bench-attribution")]
+    m.add_class::<BenchCachedIds>()?;
+    #[cfg(feature = "bench-attribution")]
+    m.add_function(wrap_pyfunction!(_bench_dlpack_fault, m)?)?;
+    #[cfg(feature = "bench-attribution")]
+    m.add_function(wrap_pyfunction!(_bench_dlpack_layout, m)?)?;
+    #[cfg(feature = "bench-attribution")]
+    m.add_function(wrap_pyfunction!(_bench_dlpack_hold_workers, m)?)?;
+    // 发布门禁读取该属性：发布产物必须为空列表（见 lib::experimental_features）。
+    m.add("EXPERIMENTAL_FEATURES", crate::experimental_features())?;
+    if let Ok(atexit) = m.py().import("atexit") {
+        if let Ok(func) = m.getattr("shutdown_inference_executor") {
+            let _ = atexit.call_method1("register", (func,));
+        }
+    }
     Ok(())
 }
 #[cfg(test)]
