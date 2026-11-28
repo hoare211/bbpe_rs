@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bbpe_tokenizer"
-version = "0.5.1"
+version = "0.5.2"
 description = "A high-performance byte-level BPE tokenizer with a Rust core and Python wrapper."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

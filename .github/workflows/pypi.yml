@@ -32,12 +32,17 @@ jobs:
           python-version: "3.12"
       - name: install release dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0" \
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0" \
             "torch>=2.0.0" "transformers>=4.30.0"
+      - name: build extension
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: .venv/bin/maturin develop --release
       - name: run strict release checks
         env:
-          BBPE_PYTHON: python
+          BBPE_PYTHON: .venv/bin/python
         run: scripts/release.sh --strict "${GITHUB_REF_NAME#v}"
 
   linux:
