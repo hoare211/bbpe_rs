@@ -10,7 +10,7 @@
 的分词器，并用确定性的 Rust 内核完成编解码。模型是一个普通 JSON 文件，自带
 出身信息（构建 commit、语料统计、预分词 pattern），加载时做自洽性校验。
 
-> **状态：0.1.0（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
+> **状态：0.5.0（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
 
 English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md)。
 

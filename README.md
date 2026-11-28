@@ -13,7 +13,7 @@ deterministic Rust core. A model is a plain JSON file carrying its own
 provenance (git commit, corpus statistics, pre-tokenizer pattern) and is
 validated for self-consistency on load.
 
-> **Status: 0.1.0 (pre-1.0).** The model format is stable; the public API may
+> **Status: 0.5.0 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
 中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。

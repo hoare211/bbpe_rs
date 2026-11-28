@@ -254,10 +254,10 @@ if has_group artifacts; then
     run_step artifacts build-wheel 1 "${MATURIN_CMD[@]}" build --release --locked \
       --interpreter "$PY" -o "$ART_DIR"
     run_step artifacts build-sdist 1 "${MATURIN_CMD[@]}" sdist -o "$ART_DIR"
-    if compgen -G "$ART_DIR/*.whl" >/dev/null; then
-      WHEEL="$(ls -1 "$ART_DIR"/*.whl | head -1)"
+    if compgen -G "$ART_DIR/bbpe_tokenizer-$PRODUCT_VERSION-*.whl" >/dev/null; then
+      WHEEL="$(ls -1 "$ART_DIR"/bbpe_tokenizer-"$PRODUCT_VERSION"-*.whl | head -1)"
       VENV="$ART_DIR/venv"
-      if "$PY" -m venv "$VENV" >>"$LOG_DIR/artifacts-venv.log" 2>&1; then
+      if "$PY" -m venv --clear "$VENV" >>"$LOG_DIR/artifacts-venv.log" 2>&1; then
         if "$VENV/bin/python" -m pip install --no-index --no-deps "$WHEEL" \
             >>"$LOG_DIR/artifacts-install.log" 2>&1; then
           PRODUCT_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
@@ -268,8 +268,8 @@ if has_group artifacts; then
         else
           missing_dep artifacts installed-smoke 1 "wheel 隔离安装失败（见 artifacts-install.log）"
         fi
-        if compgen -G "$ART_DIR/*.tar.gz" >/dev/null; then
-          SDIST="$(ls -1 "$ART_DIR"/*.tar.gz | head -1)"
+        if compgen -G "$ART_DIR/bbpe_tokenizer-$PRODUCT_VERSION.tar.gz" >/dev/null; then
+          SDIST="$ART_DIR/bbpe_tokenizer-$PRODUCT_VERSION.tar.gz"
           SDIST_VENV="$ART_DIR/sdist-venv"
           if "$PY" -m venv --clear "$SDIST_VENV" >>"$LOG_DIR/artifacts-sdist.log" 2>&1; then
             run_step artifacts sdist-install 1 \
@@ -283,7 +283,7 @@ if has_group artifacts; then
             missing_dep artifacts sdist-install 1 "无法创建 sdist 隔离环境（见 artifacts-sdist.log）"
           fi
         else
-          missing_dep artifacts build-sdist 1 "maturin 未产出 sdist"
+          missing_dep artifacts build-sdist 1 "maturin 未产出 $PRODUCT_VERSION sdist"
         fi
       else
         missing_dep artifacts venv 1 "无法创建隔离虚拟环境"

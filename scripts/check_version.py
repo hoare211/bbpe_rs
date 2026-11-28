@@ -17,7 +17,7 @@
 用法：
     python3 scripts/check_version.py
     python3 scripts/check_version.py --json
-    python3 scripts/check_version.py --expect 0.1.0 --require-clean --require-tag
+    python3 scripts/check_version.py --expect 0.5.0 --require-clean --require-tag
 """
 
 from __future__ import annotations

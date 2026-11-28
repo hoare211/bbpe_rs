@@ -22,6 +22,9 @@ venv/
 *.egg-info/
 uv.lock
 
+# Local release credentials
+.env
+
 # Editors and OS files
 .idea/
 .vscode/

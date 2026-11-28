@@ -16,9 +16,9 @@
 #
 # 用法：
 #   ./scripts/release.sh              # 开发快照；版本号取 Cargo.toml 产品版本
-#   ./scripts/release.sh 0.1.0        # 开发快照，显式版本
+#   ./scripts/release.sh 0.5.0        # 开发快照，显式版本
 #   ./scripts/release.sh --strict     # 正式候选（要求干净树 + tag v<version>）
-#   ./scripts/release.sh --strict 0.1.0
+#   ./scripts/release.sh --strict 0.5.0
 #
 # 发布策略：tag 即构建配方，产物不随仓库归档（dist/ 被 .gitignore 忽略）。
 # 在提交对应的干净树上，用下面的 BUILD_CMD + 同版本 rustc 重跑本脚本即可重建。
