@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-11-28
+
+### Fixed
+
+- Limit prebuilt Windows wheels to x64; the `sonic-simd` dependency used by
+  `sonic-rs` does not build for 32-bit x86 Windows.
+
 ## [0.5.2] - 2026-11-28
 
 ### Fixed
@@ -80,7 +87,8 @@ First public release.
 - CLI exit status is `0` when every corpus line is skipped; check the reported
   counters when a run produces a degenerate model.
 
-[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.3
 [0.5.2]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.2
 [0.5.1]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.1
 [0.5.0]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.0

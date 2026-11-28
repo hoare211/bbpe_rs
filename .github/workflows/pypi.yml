@@ -106,13 +106,6 @@ jobs:
           - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.12" }
           - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.13" }
           - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.14" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.8" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.9" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.10" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.11" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.12" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.13" }
-          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.14" }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
