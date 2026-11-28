@@ -189,10 +189,19 @@ if has_group rust-msrv; then
   elif ! command -v rustup >/dev/null 2>&1; then
     missing_dep rust-msrv msrv 1 "未找到 rustup，无法安装/切换 MSRV $MSRV"
   else
-    # Cargo.toml 声明的是 "1.85"，实际安装的 toolchain 名是 "1.85.0-<host>"；
-    # 必须解析到完整名字，`cargo +1.85` 在 rustup 上可能直接报未安装。
+    # Cargo.toml 声明的是 "1.85"，rustup 可能安装同 minor 的任意 patch（如 1.85.1）；
+    # 两位版本匹配 1.85.x，三位版本保持精确匹配。
     MSRV_TOOLCHAIN="$(rustup toolchain list 2>/dev/null \
-      | awk -v v="$MSRV" 'BEGIN {if (split(v, parts, ".") == 2) v = v ".0"} $1 == v || index($1, v "-") == 1 {print $1; exit}')"
+      | awk -v v="$MSRV" 'BEGIN {
+          n = split(v, parts, ".")
+          if (n == 2) {
+            pattern = "^" parts[1] "\\." parts[2] "\\.[0-9]+(-|$)"
+          } else {
+            gsub(/\./, "\\.", v)
+            pattern = "^" v "(-|$)"
+          }
+        }
+        $1 ~ pattern {print $1; exit}')"
     if [ -z "$MSRV_TOOLCHAIN" ]; then
       missing_dep rust-msrv msrv 1 \
         "工具链 $MSRV 未安装（rustup toolchain install $MSRV；本机不自动联网安装）"

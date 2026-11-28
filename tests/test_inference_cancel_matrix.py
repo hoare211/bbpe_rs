@@ -34,6 +34,13 @@ import time
 
 from bbpe_tokenizer.bbpe_rs import BBPETokenizer
 
+# 执行器与显式 Rayon 池共享 2×CPU 的线程预算；显式池不能超过可用核数。
+try:
+    available_cpus = len(os.sched_getaffinity(0))
+except AttributeError:
+    available_cpus = os.cpu_count() or 1
+num_threads = max(1, min(8, available_cpus))
+
 op = sys.argv[1]
 model = sys.argv[2]
 tok = BBPETokenizer(model)
@@ -43,7 +50,7 @@ text = "中文分词训练样本 abcdef0123456789 语言文字处理" * 400000  
 ids = tok.encode_ordinary(text) if op == "decode" else None
 
 def fire():
-    time.sleep(0.3)
+    time.sleep(0.05)
     os.kill(os.getpid(), signal.SIGINT)
 
 print("READY", time.monotonic(), flush=True)
@@ -53,21 +60,21 @@ def run():
     if op == "encode":
         return tok.encode(text)
     if op == "encode_parallel":
-        return tok.encode_parallel(text, num_threads=8)
+        return tok.encode_parallel(text, num_threads=num_threads)
     if op == "encode_ordinary":
         return tok.encode_ordinary(text)
     if op == "encode_ordinary_parallel":
-        return tok.encode_ordinary_parallel(text, num_threads=8)
+        return tok.encode_ordinary_parallel(text, num_threads=num_threads)
     if op == "encode_ordinary_batch":
         return tok.encode_ordinary_batch([text, text])
     if op == "encode_ordinary_buffer":
         return tok.encode_ordinary_buffer(text)
     if op == "encode_ordinary_parallel_buffer":
-        return tok.encode_ordinary_parallel_buffer(text, num_threads=8)
+        return tok.encode_ordinary_parallel_buffer(text, num_threads=num_threads)
     if op == "encode_dlpack":
         return tok.encode_ordinary_dlpack(text)
     if op == "encode_parallel_dlpack":
-        return tok.encode_ordinary_parallel_dlpack(text, num_threads=8)
+        return tok.encode_ordinary_parallel_dlpack(text, num_threads=num_threads)
     if op == "decode":
         return tok.decode(ids)
     raise AssertionError(f"未知算子 {op}")
