@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bbpe_tokenizer"
-version = "0.5.0"
+version = "0.5.1"
 description = "A high-performance byte-level BPE tokenizer with a Rust core and Python wrapper."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -31,6 +31,7 @@ dependencies = [
 Homepage = "https://github.com/hoare211/bbpe_rs"
 Repository = "https://github.com/hoare211/bbpe_rs"
 Issues = "https://github.com/hoare211/bbpe_rs/issues"
+PyPI = "https://pypi.org/project/bbpe_tokenizer/"
 
 [project.optional-dependencies]
 logits = [

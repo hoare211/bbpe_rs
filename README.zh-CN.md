@@ -1,6 +1,7 @@
 # bbpe_rs
 
 [![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml)
+[![PyPI](https://img.shields.io/pypi/v/bbpe_tokenizer.svg)](https://pypi.org/project/bbpe_tokenizer/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 
 用 Rust 实现的 byte-level BPE 分词器训练器与编码器，带 Python 绑定。为
@@ -10,7 +11,7 @@
 的分词器，并用确定性的 Rust 内核完成编解码。模型是一个普通 JSON 文件，自带
 出身信息（构建 commit、语料统计、预分词 pattern），加载时做自洽性校验。
 
-> **状态：0.5.0（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
+> **状态：0.5.1（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
 
 English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md)。
 
@@ -81,6 +82,9 @@ done > data/train.jsonl
 ### Python
 
 ```bash
+pip install bbpe_tokenizer
+
+# 从源码安装（需要 Rust 1.85+）：
 pip install maturin
 maturin develop --release        # 或：pip install .
 ```
@@ -159,6 +163,26 @@ docs/           使用说明（中文）
 - [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) —— 完整使用说明：CLI 参考、Python API、
   模型契约、故障排查。
 - [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md) —— 英文 README。
+
+## 发布（维护者）
+
+推送精确的产品 tag（如 `v0.5.1`）会触发
+[`.github/workflows/pypi.yml`](.github/workflows/pypi.yml)：先运行严格发布门禁，
+再构建各平台 wheel 和 sdist，最后通过 Trusted Publishing 将 `bbpe_tokenizer`
+发布到 PyPI。首次发布前，在 PyPI 账户侧栏的 **Publishing** 页面为项目
+`bbpe_tokenizer` 添加 pending Trusted Publisher：owner 为 `hoare211`、repository
+为 `bbpe_rs`、workflow 为 `pypi.yml`、environment 为 `pypi`；首次上传会自动创建项目。
+同时在 GitHub 仓库创建同名 `pypi` environment，后续可按需添加保护规则。
+
+本地构建并发布当前平台的 wheel 与 sdist：
+
+```bash
+scripts/publish-pypi.sh --dry-run   # 只验证和构建，不上传
+scripts/publish-pypi.sh             # 使用 .env 中的 PYPI_TOKEN 上传
+```
+
+本地发布要求工作区干净，且 `HEAD` 精确指向 `v<version>` tag。已发布 tag 不得移动，
+PyPI 版本号不得复用。
 
 ## 参与贡献
 

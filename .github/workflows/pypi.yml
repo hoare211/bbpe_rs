@@ -1,0 +1,207 @@
+name: pypi
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-gate:
+    name: strict release gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pypi-release-gate
+      - name: install declared MSRV
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: install release dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0" \
+            "torch>=2.0.0" "transformers>=4.30.0"
+      - name: run strict release checks
+        env:
+          BBPE_PYTHON: python
+        run: scripts/release.sh --strict "${GITHUB_REF_NAME#v}"
+
+  linux:
+    name: wheel linux ${{ matrix.target }}
+    needs: release-gate
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked --find-interpreter --out target/wheels
+          manylinux: auto
+          sccache: false
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pypi-linux-${{ matrix.target }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+
+  musllinux:
+    name: wheel musllinux ${{ matrix.target }}
+    needs: release-gate
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked --find-interpreter --out target/wheels
+          manylinux: musllinux_1_2
+          sccache: false
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pypi-musllinux-${{ matrix.target }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+
+  windows:
+    name: wheel windows ${{ matrix.target }} py${{ matrix.python-version }}
+    needs: release-gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.8" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.9" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.10" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.11" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.12" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.13" }
+          - { runner: windows-latest, target: x64, python_arch: x64, python-version: "3.14" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.8" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.9" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.10" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.11" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.12" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.13" }
+          - { runner: windows-latest, target: x86, python_arch: x86, python-version: "3.14" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.python_arch }}
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked --interpreter python --out target/wheels
+          sccache: false
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pypi-windows-${{ matrix.target }}-py${{ matrix.python-version }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: wheel macos ${{ matrix.target }} py${{ matrix.python-version }}
+    needs: release-gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.8" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.9" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.10" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.11" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.12" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.13" }
+          - { runner: macos-15-intel, target: x86_64, python-version: "3.14" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.9" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.10" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.11" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.12" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.13" }
+          - { runner: macos-latest, target: aarch64, python-version: "3.14" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked --interpreter python --out target/wheels
+          sccache: false
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pypi-macos-${{ matrix.target }}-py${{ matrix.python-version }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: source distribution
+    needs: release-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out target/wheels
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pypi-sdist
+          path: target/wheels/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: [linux, musllinux, windows, macos, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: pypi-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: validate package metadata
+        run: |
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist/*
+      - name: publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

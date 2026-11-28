@@ -1,6 +1,7 @@
 # bbpe_rs
 
 [![CI](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml/badge.svg)](https://github.com/hoare211/bbpe_rs/actions/workflows/quality.yml)
+[![PyPI](https://img.shields.io/pypi/v/bbpe_tokenizer.svg)](https://pypi.org/project/bbpe_tokenizer/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 A byte-level BPE tokenizer trainer and encoder written in Rust, with Python
@@ -13,7 +14,7 @@ deterministic Rust core. A model is a plain JSON file carrying its own
 provenance (git commit, corpus statistics, pre-tokenizer pattern) and is
 validated for self-consistency on load.
 
-> **Status: 0.5.0 (pre-1.0).** The model format is stable; the public API may
+> **Status: 0.5.1 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
 中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。
@@ -92,6 +93,9 @@ instead of running into OOM.
 ### Python
 
 ```bash
+pip install bbpe_tokenizer
+
+# From a source checkout (Rust 1.85+ required):
 pip install maturin
 maturin develop --release        # or: pip install .
 ```
@@ -172,6 +176,27 @@ docs/           usage manual (Chinese)
 - [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) — full usage manual: CLI reference,
   Python API, model contract, troubleshooting (Chinese).
 - [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md) — Chinese README.
+
+## Publishing (maintainers)
+
+Pushing an exact product tag such as `v0.5.1` triggers
+[`.github/workflows/pypi.yml`](.github/workflows/pypi.yml). The workflow runs the
+strict release gates, builds platform wheels and an sdist, then publishes
+`bbpe_tokenizer` to PyPI through Trusted Publishing. Before the first release,
+open **Publishing** in the PyPI account sidebar and add a pending publisher for
+project `bbpe_tokenizer` with owner `hoare211`, repository `bbpe_rs`, workflow
+`pypi.yml`, and environment `pypi`. The first upload creates the project. Create a
+GitHub environment named `pypi` as well; protection rules can be added there later.
+
+For a local current-platform wheel and sdist, run:
+
+```bash
+scripts/publish-pypi.sh --dry-run   # validate and build without uploading
+scripts/publish-pypi.sh             # upload using PYPI_TOKEN from .env
+```
+
+Local publishing requires a clean worktree and an exact `v<version>` tag at
+`HEAD`. Never move an already-published tag or reuse a PyPI version.
 
 ## Contributing
 
