@@ -34,22 +34,27 @@ class TestP1Binding(unittest.TestCase):
         trainer = BBPETrainer(TrainerConfig(4000))
         started = threading.Event()
         progressed = threading.Event()
+        progressed_at = []
 
         def worker():
             started.set()
-            time.sleep(0.05)
+            time.sleep(0.001)
+            progressed_at.append(time.perf_counter())
             progressed.set()
 
         th = threading.Thread(target=worker)
         th.start()
         self.assertTrue(started.wait(5), "worker 线程未能启动")
 
+        train_started = time.perf_counter()
         trainer.train(TextFileReader(str(self.corpus)))
+        train_finished = time.perf_counter()
 
-        # 若 train 持 GIL，worker 在训练期间拿不到 GIL、无法开始 sleep；
-        # 训练返回后主线程立即检查，事件必为 unset。
+        # 若 train 持有 GIL，worker 只能在训练返回后运行；用时间戳排除
+        # "训练前已推进" 的竞态，同时避免固定 sleep 造成的快机器误判。
         self.assertTrue(
-            progressed.is_set(),
+            progressed.is_set()
+            and train_started <= progressed_at[0] <= train_finished,
             "训练期间未释放 GIL：worker 线程无法推进（m10 回归）",
         )
         th.join(10)

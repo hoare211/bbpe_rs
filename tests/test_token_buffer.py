@@ -231,7 +231,7 @@ import os, signal, sys, threading, time
 from bbpe_tokenizer.bbpe_rs import BBPETokenizer
 
 tok = BBPETokenizer({model!r})
-text = "长文本取消检验" * 400000
+text = "长文本取消检验" * 1200000
 t0 = time.perf_counter()
 tok.encode_ordinary_buffer(text)
 baseline = time.perf_counter() - t0

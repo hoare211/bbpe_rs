@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-11-28
+
+### Fixed
+
+- Stabilize timing-sensitive cancellation and GIL-release regression tests so
+  strict release gates validate behavior without depending on runner speed.
+
 ## [0.5.3] - 2026-11-28
 
 ### Fixed
@@ -87,7 +94,8 @@ First public release.
 - CLI exit status is `0` when every corpus line is skipped; check the reported
   counters when a run produces a degenerate model.
 
-[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.4
 [0.5.3]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.3
 [0.5.2]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.2
 [0.5.1]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.1

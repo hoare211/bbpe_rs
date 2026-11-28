@@ -1,6 +1,6 @@
 [package]
 name = "bbpe_rs"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 # nit4：edition 2024 要求 Rust ≥ 1.85。声明 rust-version（MSRV）后，
 #       低版本工具链会在构建时给出明确错误，而不是一堆难懂的语法报错。
