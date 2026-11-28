@@ -215,6 +215,18 @@ def test_report_write_failure_fails_gate(tmp_path):
     assert "summary.json 生成失败" in proc.stderr
 
 
+def test_msrv_accepts_minor_alias_for_declared_minor(tmp_path):
+    env, calls = gate_sandbox(tmp_path, "1.850.0-wrong\n1.85-test-host")
+    proc = run_sandbox_gate(tmp_path, env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    commands = calls.read_text()
+    assert "+1.85-test-host check" in commands
+    assert "+1.850.0" not in commands
+    summary = json.loads((tmp_path / "report/summary.json").read_text())
+    assert summary["conclusion"] == "pass"
+    assert len(summary["steps"]) == 2
+
+
 def test_msrv_accepts_latest_patch_for_declared_minor(tmp_path):
     env, calls = gate_sandbox(tmp_path, "1.850.0-wrong\n1.85.1-test-host")
     proc = run_sandbox_gate(tmp_path, env)

@@ -89,7 +89,9 @@ class TestP2TokenAndTimeout(unittest.TestCase):
         token = CancellationToken()
 
         def cancel_soon():
-            time.sleep(0.15)
+            # release 训练可能远快于 150ms；与 timeout 用例一样使用短延迟，
+            # 确保取消信号落在训练完成之前。
+            time.sleep(0.01)
             token.cancel()
 
         th = threading.Thread(target=cancel_soon)

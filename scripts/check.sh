@@ -189,13 +189,13 @@ if has_group rust-msrv; then
   elif ! command -v rustup >/dev/null 2>&1; then
     missing_dep rust-msrv msrv 1 "未找到 rustup，无法安装/切换 MSRV $MSRV"
   else
-    # Cargo.toml 声明的是 "1.85"，rustup 可能安装同 minor 的任意 patch（如 1.85.1）；
-    # 两位版本匹配 1.85.x，三位版本保持精确匹配。
+    # Cargo.toml 声明的是 "1.85"，rustup 可能使用 minor 别名（1.85-<host>）
+    # 或同 minor 的任意 patch（1.85.1-<host>）；三位版本保持精确匹配。
     MSRV_TOOLCHAIN="$(rustup toolchain list 2>/dev/null \
       | awk -v v="$MSRV" 'BEGIN {
           n = split(v, parts, ".")
           if (n == 2) {
-            pattern = "^" parts[1] "\\." parts[2] "\\.[0-9]+(-|$)"
+            pattern = "^" parts[1] "\\." parts[2] "(\\.[0-9]+)?(-|$)"
           } else {
             gsub(/\./, "\\.", v)
             pattern = "^" v "(-|$)"
