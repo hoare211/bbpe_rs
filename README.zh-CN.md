@@ -119,6 +119,25 @@ view = memoryview(buf)  # 只读、连续 int32
 `encode_ordinary_dlpack(text)` 可一次性独占交接给 `torch.from_dlpack(...)`。
 NumPy 为可选依赖：`pip install "bbpe_tokenizer[numpy]"`。
 
+### 命令行（原生 CLI）
+
+默认 Python 包不包含 `bbpe` 命令。通过 `cli` extra 同时安装 Python API 和原生 CLI：
+
+```bash
+pip install "bbpe_tokenizer[cli]"
+```
+
+也可以只安装独立原生 CLI（不拉取 Python API 包和 `jinja2`）：
+
+```bash
+pip install bbpe_tokenizer_cli
+```
+
+安装后的 `bbpe` 是原生可执行文件，运行时不启动 Python 解释器，也不导入扩展模块。
+组合升级请继续带 extra：`pip install --upgrade "bbpe_tokenizer[cli]"`（extras 不会永久保存）。
+完整卸载可执行 `pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`。如果 `PATH` 中同时有
+Cargo 构建的 `bbpe`，可用 `command -v bbpe` 确认当前调用的是哪一个。
+
 ## 性能
 
 以下为单机 43 GB 内存 + SSD、中文网页语料、10 万词表下的实测值，仅供参考，
@@ -168,21 +187,25 @@ docs/           使用说明（中文）
 
 推送精确的产品 tag（如 `v0.5.4`）会触发
 [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml)：先运行严格发布门禁，
-再构建各平台 wheel 和 sdist，最后通过 Trusted Publishing 将 `bbpe_tokenizer`
-发布到 PyPI。首次发布前，在 PyPI 账户侧栏的 **Publishing** 页面为项目
-`bbpe_tokenizer` 添加 pending Trusted Publisher：owner 为 `hoare211`、repository
-为 `bbpe_rs`、workflow 为 `pypi.yml`、environment 为 `pypi`；首次上传会自动创建项目。
-同时在 GitHub 仓库创建同名 `pypi` environment，后续可按需添加保护规则。
+再为 Python API（`bbpe_tokenizer`）和原生 CLI（`bbpe_tokenizer_cli`）分别构建各平台
+wheel 与 sdist，对每个 CLI 制品执行安装冒烟，最后通过 Trusted Publishing **先发布 CLI 包、
+再发布 API 包**。首次发布前，在 PyPI 账户侧栏的 **Publishing** 页面分别为
+`bbpe_tokenizer` 与 `bbpe_tokenizer_cli` 添加 pending Trusted Publisher：owner 为
+`hoare211`、repository 为 `bbpe_rs`、workflow 为 `pypi.yml`、environment 为 `pypi`；
+每个项目的首次上传会自动创建对应项目。同时在 GitHub 仓库创建同名 `pypi` environment，
+后续可按需添加保护规则。API 包通过 `cli` extra 精确绑定同版本 CLI 包。
 
-本地构建并发布当前平台的 wheel 与 sdist：
+本地构建并发布当前平台的 API 与 CLI wheel / sdist：
 
 ```bash
 scripts/publish-pypi.sh --dry-run   # 只验证和构建，不上传
 scripts/publish-pypi.sh             # 使用 .env 中的 PYPI_TOKEN 上传
 ```
 
-本地发布要求工作区干净，且 `HEAD` 精确指向 `v<version>` tag。已发布 tag 不得移动，
-PyPI 版本号不得复用。
+本地脚本同样先发布 CLI 包再发布 API 包，上传前核对 PyPI 同版本既有文件与本地内容一致，
+内容不一致则拒绝上传，只补发缺失制品。本地发布要求工作区干净，且 `HEAD` 精确指向
+`v<version>` tag；已发布 tag 不得移动，PyPI 版本号不得复用。本地令牌需要同时具备两个包
+的上传权限，或为两个包分别提供凭据。
 
 ## 参与贡献
 

@@ -18,6 +18,7 @@ autobins = false
 # 与中文手册属于仓库侧资产，不进发布包（也避免 tar 内的非 ASCII 路径）。
 exclude = [
     "bench/",
+    "packaging/",
     "python/",
     "docs/",
     ".github/",

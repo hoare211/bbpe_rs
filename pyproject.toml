@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0"]
+requires = ["maturin>=1.16,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -34,6 +34,10 @@ Issues = "https://github.com/hoare211/bbpe_rs/issues"
 PyPI = "https://pypi.org/project/bbpe_tokenizer/"
 
 [project.optional-dependencies]
+# 按需安装原生 `bbpe` 命令；CLI 是独立发行包，不与 API 互相依赖。
+cli = [
+    "bbpe_tokenizer_cli==0.5.4",
+]
 logits = [
     "torch>=2.0.0",
     "transformers>=4.30.0",

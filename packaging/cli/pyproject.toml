@@ -1,0 +1,43 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "bbpe_tokenizer_cli"
+version = "0.5.4"
+description = "Native bbpe command-line tool for byte-level BPE."
+requires-python = ">=3.8"
+license = "MIT OR Apache-2.0"
+# Maturin 禁止 license-files 使用父目录路径；副本放在 legal/ 下并随仓库同步。
+license-files = ["legal/LICENSE-*"]
+readme = "../../README.md"
+authors = [{ name = "bbpe_rs contributors" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing :: Linguistic",
+]
+keywords = ["bpe", "tokenizer", "nlp", "text-processing"]
+
+[project.urls]
+Homepage = "https://github.com/hoare211/bbpe_rs"
+Repository = "https://github.com/hoare211/bbpe_rs"
+Issues = "https://github.com/hoare211/bbpe_rs/issues"
+PyPI = "https://pypi.org/project/bbpe_tokenizer-cli/"
+
+[tool.maturin]
+# CLI 发行包只包含原生 `bbpe`，不启用 PyO3，也不携带 Python 扩展。
+bindings = "bin"
+manifest-path = "../../Cargo.toml"
+no-default-features = true
+locked = true
+strip = true
+targets = [
+    { name = "bbpe", kind = "bin" },
+]
+
+# 关闭自动 Rust SBOM：其 UUID / 时间戳 / 绝对路径 bom-ref 会让同一版本
+# 每次构建产生不同内容，影响发布产物的可复现性与一致性校验。
+[tool.maturin.sbom]
+rust = false

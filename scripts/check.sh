@@ -255,7 +255,14 @@ if has_group artifacts; then
   else
     ART_DIR="$LOG_DIR/artifacts"
     PRODUCT_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-    mkdir -p "$ART_DIR"
+    CLI_ART_DIR="$ART_DIR/cli"
+    mkdir -p "$ART_DIR" "$CLI_ART_DIR"
+    build_cli_wheel() {
+      (cd "$ROOT/packaging/cli" && "${MATURIN_CMD[@]}" build --release --locked --out "$CLI_ART_DIR")
+    }
+    build_cli_sdist() {
+      (cd "$ROOT/packaging/cli" && "${MATURIN_CMD[@]}" sdist --out "$CLI_ART_DIR")
+    }
     # --interpreter 必须显式指定：maturin build 默认可能挑 PATH 里的 python3，
     # 产出与后面 venv 不匹配的 wheel（实测 cp310 wheel 装进 cp312 venv 失败）。
     run_step artifacts build-cli 1 \
@@ -263,6 +270,43 @@ if has_group artifacts; then
     run_step artifacts build-wheel 1 "${MATURIN_CMD[@]}" build --release --locked \
       --interpreter "$PY" -o "$ART_DIR"
     run_step artifacts build-sdist 1 "${MATURIN_CMD[@]}" sdist -o "$ART_DIR"
+    run_step artifacts build-cli-wheel 1 build_cli_wheel
+    run_step artifacts build-cli-sdist 1 build_cli_sdist
+    if compgen -G "$CLI_ART_DIR/bbpe_tokenizer_cli-$PRODUCT_VERSION-*.whl" >/dev/null; then
+      CLI_WHEEL="$(ls -1 "$CLI_ART_DIR"/bbpe_tokenizer_cli-"$PRODUCT_VERSION"-*.whl | head -1)"
+      CLI_VENV="$ART_DIR/cli-venv"
+      if "$PY" -m venv --clear "$CLI_VENV" >>"$LOG_DIR/artifacts-cli-venv.log" 2>&1; then
+        if "$CLI_VENV/bin/python" -m pip install --no-index --no-deps "$CLI_WHEEL" \
+            >>"$LOG_DIR/artifacts-cli-install.log" 2>&1; then
+          run_step artifacts cli-installed-smoke 1 \
+            "$CLI_VENV/bin/python" tests/cli_artifact_smoke.py \
+            --expect-prefix "$CLI_VENV" --expect-version "$PRODUCT_VERSION" \
+            --wheel "$CLI_WHEEL"
+        else
+          missing_dep artifacts cli-installed-smoke 1 "CLI wheel 隔离安装失败（见 artifacts-cli-install.log）"
+        fi
+        if compgen -G "$CLI_ART_DIR/bbpe_tokenizer_cli-$PRODUCT_VERSION.tar.gz" >/dev/null; then
+          CLI_SDIST="$CLI_ART_DIR/bbpe_tokenizer_cli-$PRODUCT_VERSION.tar.gz"
+          CLI_SDIST_VENV="$ART_DIR/cli-sdist-venv"
+          if "$PY" -m venv --clear "$CLI_SDIST_VENV" >>"$LOG_DIR/artifacts-cli-sdist.log" 2>&1; then
+            run_step artifacts cli-sdist-install 1 \
+              "$CLI_SDIST_VENV/bin/python" -I -m pip install --no-cache-dir --no-deps \
+              --config-settings=build-args=--locked "$CLI_SDIST"
+            run_step artifacts cli-sdist-installed-smoke 1 \
+              "$CLI_SDIST_VENV/bin/python" -I tests/cli_artifact_smoke.py \
+              --expect-prefix "$CLI_SDIST_VENV" --expect-version "$PRODUCT_VERSION"
+          else
+            missing_dep artifacts cli-sdist-install 1 "无法创建 CLI sdist 隔离环境（见 artifacts-cli-sdist.log）"
+          fi
+        else
+          missing_dep artifacts build-cli-sdist 1 "maturin 未产出 CLI $PRODUCT_VERSION sdist"
+        fi
+      else
+        missing_dep artifacts cli-venv 1 "无法创建 CLI 隔离虚拟环境"
+      fi
+    else
+      missing_dep artifacts build-cli-wheel 1 "maturin 未产出 CLI wheel"
+    fi
     if compgen -G "$ART_DIR/bbpe_tokenizer-$PRODUCT_VERSION-*.whl" >/dev/null; then
       WHEEL="$(ls -1 "$ART_DIR"/bbpe_tokenizer-"$PRODUCT_VERSION"-*.whl | head -1)"
       VENV="$ART_DIR/venv"

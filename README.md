@@ -131,6 +131,28 @@ view = memoryview(buf)  # read-only, contiguous int32
 `encode_ordinary_dlpack(text)` provides a one-shot CPU int32 handoff for
 `torch.from_dlpack(...)`. NumPy is optional: `pip install "bbpe_tokenizer[numpy]"`.
 
+### CLI
+
+The default Python package does not install a `bbpe` command. Install the native
+CLI together with the Python API through the `cli` extra:
+
+```bash
+pip install "bbpe_tokenizer[cli]"
+```
+
+Or install only the standalone native CLI (no Python API package, no `jinja2`):
+
+```bash
+pip install bbpe_tokenizer_cli
+```
+
+The installed `bbpe` executable is a native binary and does not start Python or
+import the extension module at runtime. Upgrade the combination together with
+`pip install --upgrade "bbpe_tokenizer[cli]"`; extras are not sticky, so include
+`[cli]` on later upgrades. Remove both packages with
+`pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`. If a Cargo-built `bbpe` is
+also on `PATH`, use `command -v bbpe` to confirm which one runs.
+
 ## Performance
 
 Indicative numbers from a single 43 GB RAM machine with an SSD, Chinese
@@ -181,22 +203,30 @@ docs/           usage manual (Chinese)
 
 Pushing an exact product tag such as `v0.5.4` triggers
 [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml). The workflow runs the
-strict release gates, builds platform wheels and an sdist, then publishes
-`bbpe_tokenizer` to PyPI through Trusted Publishing. Before the first release,
-open **Publishing** in the PyPI account sidebar and add a pending publisher for
-project `bbpe_tokenizer` with owner `hoare211`, repository `bbpe_rs`, workflow
-`pypi.yml`, and environment `pypi`. The first upload creates the project. Create a
-GitHub environment named `pypi` as well; protection rules can be added there later.
+strict release gates, builds platform wheels and sdists for both the Python API
+(`bbpe_tokenizer`) and the native CLI (`bbpe_tokenizer_cli`), installs and smoke
+tests each CLI artifact, then publishes the CLI package first and the API
+package last through Trusted Publishing. Before the first release, open
+**Publishing** in the PyPI account sidebar and add pending publishers for both
+`bbpe_tokenizer` and `bbpe_tokenizer_cli` with owner `hoare211`, repository
+`bbpe_rs`, workflow `pypi.yml`, and environment `pypi`. Each first upload creates
+its project. Create a GitHub environment named `pypi` as well; protection rules
+can be added there later. The API package pins the matching CLI version through
+its `cli` extra.
 
-For a local current-platform wheel and sdist, run:
+For local current-platform API and CLI wheels/sdists, run:
 
 ```bash
 scripts/publish-pypi.sh --dry-run   # validate and build without uploading
 scripts/publish-pypi.sh             # upload using PYPI_TOKEN from .env
 ```
 
-Local publishing requires a clean worktree and an exact `v<version>` tag at
-`HEAD`. Never move an already-published tag or reuse a PyPI version.
+The local script publishes the CLI package before the API package, checks
+already-published files for the same version and refuses content mismatches, and
+only uploads missing artifacts. Local publishing requires a clean worktree and an
+exact `v<version>` tag at `HEAD`. Never move an already-published tag or reuse a
+PyPI version. The local token must have upload permission for both packages, or
+use separate credentials per package.
 
 ## Contributing
 

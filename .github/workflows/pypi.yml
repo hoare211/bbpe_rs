@@ -34,7 +34,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install "maturin>=1.0,<2.0" pytest "jinja2>=3.1.0" \
+          .venv/bin/python -m pip install "maturin>=1.16,<2.0" pytest "jinja2>=3.1.0" \
             "torch>=2.0.0" "transformers>=4.30.0"
       - name: build extension
         env:
@@ -178,19 +178,235 @@ jobs:
           path: target/wheels/*.tar.gz
           if-no-files-found: error
 
-  publish:
-    name: publish to PyPI
-    needs: [linux, musllinux, windows, macos, sdist]
+  cli-linux:
+    name: CLI wheel linux ${{ matrix.target }}
+    needs: release-gate
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: packaging/cli
+          target: ${{ matrix.target }}
+          args: --release --locked --compatibility pypi --out ../../target/wheels
+          manylinux: auto
+          sccache: false
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cli-linux-${{ matrix.target }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+      - name: setup qemu for aarch64 smoke
+        if: matrix.target == 'aarch64'
+        uses: docker/setup-qemu-action@v3
+      - name: smoke test CLI wheel
+        env:
+          SMOKE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          WHEEL="$(ls target/wheels/bbpe_tokenizer_cli-*.whl)"
+          VERSION="${SMOKE_TAG#v}"
+          if [ "$TARGET" = "x86_64" ]; then
+            python -m venv cli-smoke-venv
+            cli-smoke-venv/bin/python -m pip install --no-index --no-deps "$WHEEL"
+            cli-smoke-venv/bin/python tests/cli_artifact_smoke.py \
+              --expect-prefix "$PWD/cli-smoke-venv" \
+              --expect-version "$VERSION" --wheel "$WHEEL"
+          else
+            docker run --rm --platform linux/arm64 \
+              -v "$PWD:/repo:ro" -w /repo \
+              -e SMOKE_WHEEL="/repo/$WHEEL" -e SMOKE_VERSION="$VERSION" \
+              debian:bookworm-slim sh -c '
+                apt-get update -qq &&
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 libgcc-s1 >/dev/null &&
+                python3 /repo/tests/cli_artifact_smoke.py \
+                  --wheel "$SMOKE_WHEEL" --expect-version "$SMOKE_VERSION"
+              '
+          fi
+
+  cli-musllinux:
+    name: CLI wheel musllinux ${{ matrix.target }}
+    needs: release-gate
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: packaging/cli
+          target: ${{ matrix.target }}
+          args: --release --locked --compatibility pypi --out ../../target/wheels
+          manylinux: musllinux_1_2
+          sccache: false
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cli-musllinux-${{ matrix.target }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+      - name: setup qemu for aarch64 smoke
+        if: matrix.target == 'aarch64'
+        uses: docker/setup-qemu-action@v3
+      - name: smoke test CLI wheel in Alpine
+        env:
+          SMOKE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          WHEEL="$(ls target/wheels/bbpe_tokenizer_cli-*.whl)"
+          VERSION="${SMOKE_TAG#v}"
+          PLATFORM="linux/amd64"
+          if [ "$TARGET" = "aarch64" ]; then
+            PLATFORM="linux/arm64"
+          fi
+          docker run --rm --platform "$PLATFORM" \
+            -v "$PWD:/repo:ro" -w /repo \
+            -e SMOKE_WHEEL="/repo/$WHEEL" -e SMOKE_VERSION="$VERSION" \
+            alpine:3.20 sh -c '
+              apk add --no-cache python3 libgcc >/dev/null &&
+              python3 /repo/tests/cli_artifact_smoke.py \
+                --wheel "$SMOKE_WHEEL" --expect-version "$SMOKE_VERSION"
+            '
+
+  cli-windows:
+    name: CLI wheel windows x64
+    needs: release-gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: packaging/cli
+          target: x64
+          args: --release --locked --compatibility pypi --out ../../target/wheels
+          sccache: false
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cli-windows-x64
+          path: target/wheels/*.whl
+          if-no-files-found: error
+      - name: smoke test CLI wheel
+        shell: pwsh
+        env:
+          SMOKE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wheels = @(Get-ChildItem target/wheels/bbpe_tokenizer_cli-*.whl)
+          if ($wheels.Count -ne 1) { throw "expected exactly one CLI wheel" }
+          $wheel = $wheels[0].FullName
+          $version = $env:SMOKE_TAG.TrimStart("v")
+          python -m venv cli-smoke-venv
+          cli-smoke-venv\Scripts\python.exe -m pip install --no-index --no-deps $wheel
+          cli-smoke-venv\Scripts\python.exe tests\cli_artifact_smoke.py `
+            --expect-prefix "$PWD\cli-smoke-venv" --expect-version $version --wheel $wheel
+
+  cli-macos:
+    name: CLI wheel macos ${{ matrix.target }}
+    needs: release-gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: x86_64 }
+          - { runner: macos-latest, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: packaging/cli
+          target: ${{ matrix.target }}
+          args: --release --locked --compatibility pypi --out ../../target/wheels
+          sccache: false
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cli-macos-${{ matrix.target }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+      - name: smoke test CLI wheel
+        env:
+          SMOKE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          WHEEL="$(ls target/wheels/bbpe_tokenizer_cli-*.whl)"
+          VERSION="${SMOKE_TAG#v}"
+          python -m venv cli-smoke-venv
+          cli-smoke-venv/bin/python -m pip install --no-index --no-deps "$WHEEL"
+          cli-smoke-venv/bin/python tests/cli_artifact_smoke.py \
+            --expect-prefix "$PWD/cli-smoke-venv" \
+            --expect-version "$VERSION" --wheel "$WHEEL"
+
+  cli-sdist:
+    name: CLI source distribution
+    needs: release-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          working-directory: packaging/cli
+          args: --out ../../target/wheels
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cli-sdist
+          path: target/wheels/*.tar.gz
+          if-no-files-found: error
+      - name: smoke test CLI sdist install
+        env:
+          SMOKE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SDIST="$(ls target/wheels/bbpe_tokenizer_cli-*.tar.gz)"
+          VERSION="${SMOKE_TAG#v}"
+          python -m venv cli-sdist-smoke
+          cli-sdist-smoke/bin/python -m pip install --no-cache-dir --no-deps "$SDIST"
+          cli-sdist-smoke/bin/python tests/cli_artifact_smoke.py \
+            --expect-prefix "$PWD/cli-sdist-smoke" --expect-version "$VERSION"
+
+  publish-cli:
+    name: publish CLI to PyPI
+    needs: [cli-linux, cli-musllinux, cli-windows, cli-macos, cli-sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
         with:
-          pattern: pypi-*
-          path: dist
+          pattern: cli-*
+          path: dist-cli
           merge-multiple: true
       - uses: actions/setup-python@v6
         with:
@@ -198,8 +414,49 @@ jobs:
       - name: validate package metadata
         run: |
           python -m pip install --upgrade pip twine
-          python -m twine check --strict dist/*
-      - name: publish
+          python -m twine check --strict dist-cli/*
+      - name: verify existing PyPI artifacts match local content
+        run: |
+          python scripts/pypi_publish_guard.py \
+            --package bbpe_tokenizer_cli \
+            --version "${GITHUB_REF_NAME#v}" \
+            --dist dist-cli
+      - name: publish CLI package
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist/
+          packages-dir: dist-cli/
+          skip-existing: true
+
+  publish-api:
+    name: publish API to PyPI
+    needs: [linux, musllinux, windows, macos, sdist, publish-cli]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: pypi-*
+          path: dist-api
+          merge-multiple: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: validate package metadata
+        run: |
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist-api/*
+      - name: verify existing PyPI artifacts match local content
+        run: |
+          python scripts/pypi_publish_guard.py \
+            --package bbpe_tokenizer \
+            --version "${GITHUB_REF_NAME#v}" \
+            --dist dist-api
+      - name: publish API package
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-api/
+          skip-existing: true

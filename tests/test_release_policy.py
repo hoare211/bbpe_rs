@@ -58,6 +58,9 @@ def test_version_sources_are_consistent():
     data = json.loads(proc.stdout)
     assert data["ok"] is True, data["problems"]
     assert data["cargo_version"] == data["pyproject_version"] == cargo_version()
+    assert data["cli_package_version"] == cargo_version()
+    assert data["cli_extra_pin"] == cargo_version()
+    assert data["cli_license_files_in_sync"] is True
     # 模型格式版本与产品版本是不同口径，必须显式可见
     assert data["model_format"] == "bbpe-rs-model"
     assert data["model_format_version"] == 1
@@ -417,3 +420,86 @@ def test_sdist_gate_requires_isolated_install_and_installed_smoke():
     assert '--config-settings=build-args=--locked "$SDIST"' in text
     assert '"$SDIST_VENV/bin/python" -I tests/installed_artifact_smoke.py' in text
     assert 'missing_dep artifacts build-sdist 1' in text
+
+
+def test_cli_distribution_manifest_contract():
+    root_pyproject = _read_toml(ROOT / "pyproject.toml")
+    root_maturin = root_pyproject["tool"]["maturin"]
+    assert root_maturin["features"] == ["python-extension"]
+    assert any(
+        dep.startswith("maturin>=1.16")
+        for dep in root_pyproject["build-system"]["requires"]
+    )
+    cli_path = ROOT / "packaging" / "cli" / "pyproject.toml"
+    cli = _read_toml(cli_path)
+    assert cli["project"]["name"] == "bbpe_tokenizer_cli"
+    assert cli["project"]["version"] == cargo_version()
+    assert cli["project"]["readme"] == "../../README.md"
+    assert cli["project"]["license-files"] == ["legal/LICENSE-*"]
+    assert not cli["project"].get("dependencies")
+    assert any(
+        dep.startswith("maturin>=1.16")
+        for dep in cli["build-system"]["requires"]
+    )
+    maturin = cli["tool"]["maturin"]
+    assert maturin["bindings"] == "bin"
+    assert maturin["manifest-path"] == "../../Cargo.toml"
+    assert maturin["no-default-features"] is True
+    assert maturin["locked"] is True
+    assert maturin["targets"] == [{"name": "bbpe", "kind": "bin"}]
+    assert maturin["sbom"]["rust"] is False
+    cargo = _read_toml(ROOT / "Cargo.toml")
+    assert "packaging/" in cargo["package"]["exclude"]
+
+
+def test_cli_extra_exact_pin_and_license_copies():
+    root = _read_toml(ROOT / "pyproject.toml")
+    assert root["project"]["optional-dependencies"]["cli"] == [
+        f"bbpe_tokenizer_cli=={cargo_version()}"
+    ]
+    for name in ("LICENSE-APACHE", "LICENSE-MIT"):
+        assert (ROOT / "packaging" / "cli" / "legal" / name).read_bytes() == (
+            ROOT / name
+        ).read_bytes()
+
+
+def test_artifact_gate_builds_and_smokes_cli_packages():
+    text = (ROOT / "scripts" / "check.sh").read_text(encoding="utf-8")
+    assert "build_cli_wheel" in text and "build_cli_sdist" in text
+    assert 'bbpe_tokenizer_cli-$PRODUCT_VERSION-*.whl' in text
+    assert 'bbpe_tokenizer_cli-$PRODUCT_VERSION.tar.gz' in text
+    assert "tests/cli_artifact_smoke.py" in text
+    assert "cli-installed-smoke" in text
+    assert "cli-sdist-installed-smoke" in text
+
+
+def test_pypi_workflow_builds_and_publishes_cli_first():
+    text = (ROOT / ".github" / "workflows" / "pypi.yml").read_text(encoding="utf-8")
+    for marker in (
+        "cli-linux:",
+        "cli-musllinux:",
+        "cli-windows:",
+        "cli-macos:",
+        "cli-sdist:",
+        "publish-cli:",
+        "publish-api:",
+        "working-directory: packaging/cli",
+        "maturin-version: v1.16.0",
+        "tests/cli_artifact_smoke.py",
+        "scripts/pypi_publish_guard.py",
+        "skip-existing: true",
+        "needs: [linux, musllinux, windows, macos, sdist, publish-cli]",
+    ):
+        assert marker in text, marker
+    assert text.count("environment: pypi") >= 2
+    assert text.index("publish-cli:") < text.index("publish-api:")
+
+
+def test_local_publish_script_orders_cli_and_guards_existing_release():
+    text = (ROOT / "scripts" / "publish-pypi.sh").read_text(encoding="utf-8")
+    assert "scripts/pypi_publish_guard.py" in text
+    assert text.count("scripts/pypi_publish_guard.py") >= 2
+    assert "UPLOAD_CLI" in text and "UPLOAD_API" in text
+    assert text.index("已发布 CLI 包") < text.index("已发布 API 包")
+    assert '--package bbpe_tokenizer_cli' in text
+    assert '--package bbpe_tokenizer ' in text
