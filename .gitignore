@@ -47,3 +47,7 @@ dhat-heap.json
 /bench/200G规模语料/runs/
 /bench/binding_attribution/results/
 AGENTS.md
+
+# Documentation: only docs/使用说明.md is tracked; other docs stay local
+/docs/*
+!/docs/使用说明.md
