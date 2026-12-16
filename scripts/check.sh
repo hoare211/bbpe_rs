@@ -98,10 +98,14 @@ resolve_python() {
     PY="$(command -v python3 || true)"
   fi
   [ -n "$PY" ] || { PY="python3"; }
-  # 后续可能 cd 到别处（sdist 重建），统一成绝对路径。
+  # 后续可能 cd 到别处（sdist 重建、CLI 子工程），统一成绝对路径。
   if command -v "$PY" >/dev/null 2>&1; then
     PY="$(command -v "$PY")"
   fi
+  case "$PY" in
+    /*) ;;
+    */*) PY="$ROOT/$PY" ;;
+  esac
 }
 resolve_python
 PY_VERSION="$("$PY" -V 2>&1 | head -1 || echo 'python: unknown')"
