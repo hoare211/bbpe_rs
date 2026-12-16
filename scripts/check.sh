@@ -78,6 +78,10 @@ done
 CHECK_GROUPS=("${EXPANDED[@]}")
 
 LOG_DIR="${BBPE_CHECK_LOG_DIR:-$ROOT/target/check-reports/$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+case "$LOG_DIR" in
+  /*) ;;
+  *) LOG_DIR="$ROOT/$LOG_DIR" ;;
+esac
 mkdir -p "$LOG_DIR"
 : >"$LOG_DIR/steps.jsonl"
 RESULTS="$LOG_DIR/results.tsv"
