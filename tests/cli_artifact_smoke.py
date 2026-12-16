@@ -153,6 +153,12 @@ def check_install_isolation(prefix: Path, expected_version: str | None) -> str:
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--expect-prefix", help="CLI 安装所在隔离 venv 前缀")
     parser.add_argument("--expect-version", help="期望的产品版本")
