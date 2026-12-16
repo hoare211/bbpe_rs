@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-16
+
+### Added
+
+- Optional native `bbpe` CLI distributed as a separate PyPI package
+  (`bbpe_tokenizer_cli`), installable through the `bbpe_tokenizer[cli]` extra.
+- Release workflow now builds and smoke-tests CLI wheels and sdist across
+  Linux, musllinux, macOS and Windows before publishing, with a publish guard
+  that refuses conflicting artifacts for an already-published version.
+
 ## [0.5.4] - 2026-11-28
 
 ### Fixed
@@ -94,7 +104,8 @@ First public release.
 - CLI exit status is `0` when every corpus line is skipped; check the reported
   counters when a run produces a degenerate model.
 
-[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.5
 [0.5.4]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.4
 [0.5.3]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.3
 [0.5.2]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.2

@@ -11,7 +11,7 @@
 的分词器，并用确定性的 Rust 内核完成编解码。模型是一个普通 JSON 文件，自带
 出身信息（构建 commit、语料统计、预分词 pattern），加载时做自洽性校验。
 
-> **状态：0.5.4（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
+> **状态：0.5.5（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
 
 English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md)。
 
@@ -185,7 +185,7 @@ docs/           使用说明（中文）
 
 ## 发布（维护者）
 
-推送精确的产品 tag（如 `v0.5.4`）会触发
+推送精确的产品 tag（如 `v0.5.5`）会触发
 [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml)：先运行严格发布门禁，
 再为 Python API（`bbpe_tokenizer`）和原生 CLI（`bbpe_tokenizer_cli`）分别构建各平台
 wheel 与 sdist，对每个 CLI 制品执行安装冒烟，最后通过 Trusted Publishing **先发布 CLI 包、

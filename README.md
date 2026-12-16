@@ -14,7 +14,7 @@ deterministic Rust core. A model is a plain JSON file carrying its own
 provenance (git commit, corpus statistics, pre-tokenizer pattern) and is
 validated for self-consistency on load.
 
-> **Status: 0.5.4 (pre-1.0).** The model format is stable; the public API may
+> **Status: 0.5.5 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
 中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。
@@ -201,7 +201,7 @@ docs/           usage manual (Chinese)
 
 ## Publishing (maintainers)
 
-Pushing an exact product tag such as `v0.5.4` triggers
+Pushing an exact product tag such as `v0.5.5` triggers
 [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml). The workflow runs the
 strict release gates, builds platform wheels and sdists for both the Python API
 (`bbpe_tokenizer`) and the native CLI (`bbpe_tokenizer_cli`), installs and smoke

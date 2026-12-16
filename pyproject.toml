@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bbpe_tokenizer"
-version = "0.5.4"
+version = "0.5.5"
 description = "A high-performance byte-level BPE tokenizer with a Rust core and Python wrapper."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -36,7 +36,7 @@ PyPI = "https://pypi.org/project/bbpe_tokenizer/"
 [project.optional-dependencies]
 # 按需安装原生 `bbpe` 命令；CLI 是独立发行包，不与 API 互相依赖。
 cli = [
-    "bbpe_tokenizer_cli==0.5.4",
+    "bbpe_tokenizer_cli==0.5.5",
 ]
 logits = [
     "torch>=2.0.0",

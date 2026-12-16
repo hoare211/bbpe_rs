@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bbpe_tokenizer_cli"
-version = "0.5.4"
+version = "0.5.5"
 description = "Native bbpe command-line tool for byte-level BPE."
 requires-python = ">=3.8"
 license = "MIT OR Apache-2.0"
