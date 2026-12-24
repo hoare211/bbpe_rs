@@ -199,15 +199,28 @@ class TestHeldoutAndSampleOut(unittest.TestCase):
         self.assertTrue(held_out.exists())
         self.assertEqual(list(self.root.glob(".*.part.*")), [], "残留 .part 暂存文件")
 
-    def test_zero_heldout_rate_creates_no_empty_file(self):
+    def test_zero_heldout_rate_rejects_output_before_writing(self):
         held_out = self.root / "held.jsonl"
+        held_out.write_bytes(b"OLD")
+        t = self._trainer()
+        with self.assertRaisesRegex(ValueError, "heldout_rate"):
+            t.train(TextFileReader(self.corpus), sample_rate=0.5, heldout_out=held_out)
+        self.assertEqual(held_out.read_bytes(), b"OLD")
+        self.assertFalse(t.is_trained())
+
+    def test_heldout_only_trains_all_remaining_rows(self):
+        held_out = self.root / "held.jsonl"
+        sample_out = self.root / "sample.jsonl"
         t = self._trainer()
         t.train(
-            TextFileReader(str(self.corpus)),
-            sample_rate=0.5,
-            heldout_out=str(held_out),
+            TextFileReader(self.corpus), heldout_rate=0.1,
+            heldout_out=held_out, sample_out=sample_out,
         )
-        self.assertFalse(held_out.exists(), "rate=0 时不应留下空 held-out 文件")
+        held = set(held_out.read_bytes().splitlines())
+        sample = set(sample_out.read_bytes().splitlines())
+        self.assertTrue(held and sample)
+        self.assertFalse(held & sample)
+        self.assertEqual(held | sample, set(self.corpus.read_bytes().splitlines()))
 
     def test_param_and_path_alias_validation(self):
         t = self._trainer()
@@ -216,7 +229,7 @@ class TestHeldoutAndSampleOut(unittest.TestCase):
 
         cases = [
             ({"heldout_rate": 0.1}, "缺 heldout_out"),
-            ({"heldout_rate": 0.1, "heldout_out": str(good)}, "缺 sample_rate"),
+            ({"sample_out": str(good), "max_bytes": 1}, "缺采样设置"),
             ({"heldout_rate": 1.0}, "heldout_rate 越界"),
             ({"sample_out": str(self.corpus), "sample_rate": 0.5}, "覆盖原始语料"),
             (

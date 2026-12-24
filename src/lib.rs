@@ -1,6 +1,64 @@
+//! 字节级 BPE 训练和分词。
+//!
+//! # 加载模型并编码
+//!
+//! ```no_run
+//! use bbpe_rs::{BBPETokenizer, BbpeError};
+//!
+//! fn main() -> Result<(), BbpeError> {
+//!     let tokenizer = BBPETokenizer::load("tokenizer.json")?;
+//!     let text = "你好，世界！";
+//!     let ids = tokenizer.encode_ordinary_checked(text)?;
+//!     assert_eq!(tokenizer.decode(&ids)?, text);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 普通编码不会把文本中的特殊标记解释为 special token。需要 UTF-8 字节偏移和
+//! special 白名单时，用 [`BBPETokenizer::encode_checked`]；批量取 ID 时用
+//! [`BBPETokenizer::encode_ordinary_batch_checked`]。优先选严格接口：它们在失败时
+//! 返回错误而不是不完整结果。兼容入口 `encode`、`encode_ordinary` 及
+//! `encode_ordinary_batch` 只做尽力编码。按原 token ID 分配 embedding 行时，使用
+//! [`BBPETokenizer::id_span`]，而不是实际条目数 [`BBPETokenizer::vocab_size`]。
+//!
+//! # 训练、保存与回载
+//!
+//! 把语料保存为 UTF-8 文本 `corpus.txt`，每行一条。下例将模型写到当前目录，
+//! 同名模型文件会被替换。`300` 是训练目标，不是实际条目数；训练可能提前停止。
+//!
+//! ```no_run
+//! use bbpe_rs::{BBPETokenizer, BBPETrainer, BbpeError, CorpusReader, TrainerConfig};
+//!
+//! fn main() -> Result<(), BbpeError> {
+//!     let reader = CorpusReader::Text { filepath: "corpus.txt".into() };
+//!     let mut trainer = BBPETrainer::new(TrainerConfig::new(300), None)?;
+//!     trainer.train(&reader)?;
+//!     trainer.save("tokenizer.json")?;
+//!     let tokenizer = BBPETokenizer::load("tokenizer.json")?;
+//!     let ids = tokenizer.encode_ordinary_checked("你好，世界！")?;
+//!     assert_eq!(tokenizer.decode(&ids)?, "你好，世界！");
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # 接口边界
+//!
+//! - **常规集成**：优先使用根模块导出的训练器、分词器、配置、语料 reader、取消令牌和
+//!   错误类型。Rust `train` 不自动执行 CLI 的采样与内存预检流程；分开采样可用
+//!   [`sampling::sample_lines`]。
+//! - **底层模型访问**：`trainer.state` 保留给高级调用方和诊断。直接调用
+//!   `trainer.state.save` 不检查训练是否完成；请用 [`BBPETrainer::save`] 保存成品。
+//! - **实现与诊断**：`bench_variant`、`inference_runtime`、`pool_cache`、`external`，
+//!   以及训练/推理的观测钩子、计数器和实验开关不是面向常规集成的稳定接口。
+//! - **命令行**：[`cli`] 供可执行程序复用，可能读写标准流和操作进程级资源。
+//!   在库中训练、加载和编码请直接调用核心 API，不要通过 CLI 分发层。
+//!
+//! [`BbpeError`] 保持可穷举以兼容现有代码；只处理特定错误的调用方建议为未知错误保留传播分支。
+
 pub mod cancel;
 pub mod compare;
 pub mod error;
+/// 外排训练实现，目前面向内部与实验用途。
 pub mod external;
 pub mod inference_runtime;
 pub mod pool_cache;
@@ -9,12 +67,13 @@ pub mod tokenizer;
 pub mod trainer;
 
 pub use cancel::{CancelReason, CancelToken};
-pub use error::BbpeError;
+pub use error::{BatchEncodeError, BbpeError};
 pub use tokenizer::BBPETokenizer;
 pub use trainer::BBPETrainer;
 pub use trainer::RuntimeConfig;
 pub use trainer::TrainerConfig;
 
+pub mod bench_variant;
 pub mod bindings;
 pub mod reader;
 pub mod sampling;

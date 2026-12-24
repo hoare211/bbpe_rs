@@ -9,6 +9,7 @@
 - A1：`BBPETrainer.train` 二次调用必须报错（Python 侧是复现 A1 最自然的路径）
 - A3：`encode` 与 `encode_parallel` 对同一 `allowed_special` 必须给出相同 ids
 """
+import inspect
 import json
 import os
 import sys
@@ -16,10 +17,11 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 # 注意导入路径：maturin 把 Rust 扩展放在 `bbpe_tokenizer.bbpe_rs`（嵌套），
 # 不是顶层的 `bbpe_rs`。原测试写的是 `import bbpe_rs`，必然 ImportError。
-from bbpe_tokenizer import bbpe_rs
+from bbpe_tokenizer import BBPETokenizer, CorpusFileError, Encoding, ModelLoadError, ModelSaveError, bbpe_rs
 
 VOCAB = 256 + 20
 
@@ -56,6 +58,72 @@ class TestRustBBPEBindings(unittest.TestCase):
         text = "Hello 世界! 这是一个基于 Rust 的分词器测试。"
         ids = self.tokenizer.encode(text).ids
         self.assertEqual(text, self.tokenizer.decode(ids))
+
+    def test_public_encoding_and_runtime_signature(self):
+        self.assertIs(BBPETokenizer, bbpe_rs.BBPETokenizer)
+        self.assertIs(Encoding, bbpe_rs.Encoding)
+        tokenizer = self.tokenizer.cut_to_merges(0)
+        result = tokenizer.encode("中")
+        self.assertIsInstance(result, Encoding)
+        self.assertEqual(result.offsets, [(0, 1), (1, 2), (2, 3)])
+        self.assertEqual(result.tokens, ["�"] * 3)
+        self.assertEqual(tokenizer.decode(result.ids), "中")
+        self.assertIn("UTF-8", tokenizer.encode.__doc__)
+        for attribute in ("ids", "offsets", "tokens"):
+            with self.assertRaises(AttributeError):
+                setattr(result, attribute, [])
+        params = list(inspect.signature(bbpe_rs.BBPETrainer.train).parameters.values())
+        self.assertEqual([p.name for p in params[:3]], ["self", "reader", "cancel_token"])
+        self.assertTrue(all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params[1:]))
+
+    def test_pathlike_and_retryable_file_errors(self):
+        root = Path(self.tmp.name)
+        missing = root / "does-not-exist.txt"
+        reader = bbpe_rs.TextFileReader(missing)
+        self.assertEqual(reader.filepath, str(missing))
+        with self.assertRaisesRegex(CorpusFileError, "does-not-exist.txt"):
+            _ = reader.file_size
+        with self.assertRaisesRegex(CorpusFileError, "does-not-exist.txt"):
+            reader.iter_lines()
+        trainer = bbpe_rs.BBPETrainer(bbpe_rs.TrainerConfig(VOCAB))
+        with self.assertRaisesRegex(CorpusFileError, "does-not-exist.txt"):
+            trainer.train(reader)
+        self.assertFalse(trainer.is_trained())
+        # 不重建 trainer，即可修正路径后重试；旧位置参数调用也仍受支持。
+        trainer.train(bbpe_rs.TextFileReader(Path(self.corpus_path)), None, None)
+        self.assertTrue(trainer.is_trained())
+        model = root / "pathlike-model.json"
+        trainer.save(model)
+        self.assertEqual(BBPETokenizer(model).decode([97]), "a")
+        with self.assertRaisesRegex(ModelLoadError, "does-not-exist.txt"):
+            BBPETokenizer(missing)
+        with self.assertRaisesRegex(ModelSaveError, "父目录"):
+            trainer.save(root / "missing-parent" / "model.json")
+
+    def test_completed_zero_merge_state_is_unchanged_by_setter(self):
+        root = Path(self.tmp.name)
+        corpus = root / "zero-merges.txt"
+        corpus.write_text("ab\n", encoding="utf-8")
+        trainer = bbpe_rs.BBPETrainer(bbpe_rs.TrainerConfig(VOCAB))
+        reader = bbpe_rs.TextFileReader(corpus)
+        trainer.train(reader)
+        self.assertTrue(trainer.is_trained())
+        before, after = root / "before-setter.json", root / "after-setter.json"
+        trainer.save(before)
+        self.assertEqual(BBPETokenizer(before).actual_merges, 0)
+        trainer.set_pre_tokenizer(bbpe_rs.PreTokenizer(r"(?s).", 1))
+        trainer.save(after)
+        self.assertEqual(after.read_bytes(), before.read_bytes())
+        sample = root / "existing-sample.txt"
+        sample.write_bytes(b"OLD")
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            trainer.train(reader, sample_rate=1, sample_out=sample)
+        self.assertEqual(sample.read_bytes(), b"OLD")
+        trainer.reset()
+        trainer.train(reader)
+        trainer.save(after)
+        self.assertEqual(BBPETokenizer(after).pattern, r"(?s).")
+        self.assertEqual(json.loads(after.read_bytes())["max_chunk_bytes"], 1)
 
     def test_empty_string(self):
         ids = self.tokenizer.encode("").ids
@@ -179,6 +247,33 @@ class TestRustBBPEBindings(unittest.TestCase):
             self.tokenizer.encode_ordinary_parallel(text, num_threads=2),
             self.tokenizer.encode_ordinary(text),
         )
+
+    def test_i7_parallel_pretok_unicode_whitespace_neighbors(self):
+        r"""I7：换行和相邻的 Unicode 空白同属一个 `\s+` chunk。"""
+        corpus = os.path.join(self.tmp.name, "i7.jsonl")
+        model = os.path.join(self.tmp.name, "i7.json")
+        whitespace = "\n\u3000\u3000"
+        with open(corpus, "w", encoding="utf-8") as f:
+            json.dump({"text": ("a" + whitespace + "b") * 20}, f, ensure_ascii=False)
+        trainer = bbpe_rs.BBPETrainer(bbpe_rs.TrainerConfig(VOCAB))
+        trainer.train(bbpe_rs.JsonlFileReader.static_text(corpus))
+        trainer.save(model)
+        tok = bbpe_rs.BBPETokenizer(model)
+        self.assertEqual(len(tok.encode_ordinary(whitespace)), 1)
+        cases = {
+            "u3000 after nl": "a\n\u3000\u3000b" * 1000,
+            "u3000 before nl": "a\u3000\nb" * 1500,
+            "nbsp after nl": "a\n\u00a0b" * 2000,
+            "vertical tab after nl": "a\n\u000bb" * 2000,
+            "crlf": "a\r\nb" * 2000,
+            "consecutive nl": "a\n\nb" * 2000,
+            "indented line": "  indent\nnext" * 800,
+        }
+        for label, text in cases.items():
+            serial = tok.encode_ordinary(text)
+            par = tok.encode_ordinary_parallel(text, num_threads=2)
+            self.assertEqual(serial, par, label)
+            self.assertEqual(tok.decode(serial), text, label)
 
     # ---------- UTF-8 状态机 ----------
 
@@ -518,6 +613,24 @@ class TestRustBBPEBindings(unittest.TestCase):
         re_tk = tk.rewrite_pattern(new_pat)
         self.assertEqual(re_tk.pattern, new_pat)
         self.assertNotEqual(tk.pattern, new_pat)
+
+    def test_rewrite_rejects_empty_pattern_without_changing_original(self):
+        tokenizer = self.tokenizer
+        text = "Hello 世界"
+        original_pattern = tokenizer.pattern
+        original_ids = tokenizer.encode_ordinary(text)
+        with self.assertRaisesRegex(RuntimeError, "pattern.*不能为空"):
+            tokenizer.rewrite_pattern("")
+        self.assertEqual(tokenizer.pattern, original_pattern)
+        self.assertEqual(tokenizer.encode_ordinary(text), original_ids)
+        tokenizer.validate()
+
+    def test_batch_failure_names_first_sample_and_byte_offset(self):
+        tokenizer = self.tokenizer.rewrite_pattern("[中a]+")
+        self.assertEqual(tokenizer.encode_ordinary_batch(["", "中"]), [[], tokenizer.encode_ordinary("中")])
+        # 首个失败样本里，'!' 位于 UTF-8 字节 3，而不是字符下标 1。
+        with self.assertRaisesRegex(RuntimeError, r"texts\[2\].*字节 3"):
+            tokenizer.encode_ordinary_batch(["中", "", "中!", "!"])
 
     def test_batch_encode_and_truncate_guard(self):
         texts = ["Hello 世界", "abc", ""]

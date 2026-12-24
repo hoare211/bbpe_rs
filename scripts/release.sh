@@ -180,7 +180,7 @@ stage() { # stage <dir> <bins...>
 stage "dist/bbpe-$VERSION-full" "${FULL_BINS[@]}" "${LEGACY_BINS[@]}"
 stage "dist/bbpe-$VERSION-v2" "${V2_BINS[@]}"
 
-# 两个包共用同一份使用说明（v2 包只需看“快速上手 + 小语料”两节）。
+# 两个包共用同一份使用说明（v2 包只需看"快速上手 + 小语料"两节）
 # 文档缺失时阻断发布，避免产出不含使用说明的发布包。
 DOC_SRC="docs/使用说明.md"
 if [ ! -f "$DOC_SRC" ]; then

@@ -2,31 +2,35 @@
 //
 // 词表规模扫描：一次训练，评估全部候选规模 —— **用数据选 vocab_size，而不是拍脑袋**。
 //
-// 原理：BPE 的贪心前缀性质 ⟹ **前 k 次合并 == 总词表 256+k 训练所得的合并序列**（严格成立）。
+// 原理：BPE 的贪心前缀性质 ⟹ **前 k 次合并 == 普通词表 256+k 训练所得的合并序列**（严格成立）。
 //       而本项目 `new_id = 256 + i` 把合并次序编码进了 id ⟹ 直接按 id 截断即得前 k 次合并的词表。
 //       ⟹ 只需以 K_max 训一次，即可离线评估 K ≤ K_max 的全部取值，零额外训练成本。
 //
-// 单位（三支柱 · 支柱二）：`--vocabs` 与 `--export-at` 一律是**总词表大小**（256 + K），
+// 单位（三支柱 · 支柱二）：`--vocabs` 与 `--export-at` 一律是**普通词表大小**（256 + K），
 //       与 `train --vocab` / `cut --vocab` 完全同口径。旧的"merges 数"口径已废弃，
-//       表格里 K 与总词表**两列都打印**，不再需要心算。
+//       表格里 K 与普通词表**两列都打印**，不再需要心算。
 //
 // 产出：bytes/token（越高越好）随规模的曲线 + 边际收益，用于定位拐点；
 //       `--export-at` 可直接吐出对应模型，省掉"看表 → 手算 256+K → 敲 cut"这一步。
 
-use super::cut::cut_loaded;
+use super::cut::cut_loaded_cancel;
 use super::util::{
-    CliResult, TempFileGuard, ensure_parent, human_bytes, k_to_vocab, looks_like_k, parse_num_list,
+    CliResult, TempFileGuard, ensure_parent, human_bytes, looks_like_k, parse_num_list, same_path,
     temp_path, vocab_to_k,
 };
+use super::util::{stderrln, stdoutln};
 use crate::BBPETokenizer;
 use crate::reader::CorpusReader;
-use crate::tokenizer::{BpeState, LoadOptions};
+use crate::tokenizer::LoadOptions;
 
 pub const DEFAULT_VOCABS: [usize; 8] = [
     8_448, 16_640, 33_024, 49_408, 65_792, 98_560, 131_328, 150_256,
 ];
 
 pub fn run(args: Vec<String>) -> CliResult {
+    if super::util::check_args("sweep", &args)? {
+        return Ok(());
+    }
     let mut model = String::new();
     let mut held_out = String::new();
     let mut format = String::from("jsonl");
@@ -35,6 +39,7 @@ pub fn run(args: Vec<String>) -> CliResult {
     let mut export_dir: Option<String> = None;
     let mut max_bytes: u64 = 50 << 20;
     let mut allow_legacy = false;
+    let mut json = false;
 
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -52,21 +57,71 @@ pub fn run(args: Vec<String>) -> CliResult {
                     .map_err(|e| format!("--max-bytes: {e}"))?
             }
             "--allow-legacy-pattern" => allow_legacy = true,
+            "--json" => json = true,
             other => return Err(format!("未知参数: {other}").into()),
         }
     }
     if model.is_empty() || held_out.is_empty() {
         return Err("必须提供 --model 与 --held-out".into());
     }
+    if max_bytes == 0 {
+        return Err("--max-bytes 必须 > 0（单位：解析后文本的 UTF-8 字节）".into());
+    }
+    let reader = match format.as_str() {
+        "jsonl" => CorpusReader::JsonlStaticText {
+            filepath: held_out.clone(),
+        },
+        "text" => CorpusReader::Text {
+            filepath: held_out.clone(),
+        },
+        other => return Err(format!("未知 --format: {other}（支持 jsonl | text）").into()),
+    };
     for &v in vocabs.iter().chain(export_at.iter()) {
         if v <= 256 {
-            return Err(format!("总词表必须 > 256（256 基础字节 + merges 数），实际 {v}").into());
+            return Err(format!("普通词表必须 > 256（256 基础字节 + merges 数），实际 {v}").into());
         }
+    }
+    let dir = export_dir.unwrap_or_else(|| {
+        std::path::Path::new(&model)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".to_string())
+    });
+    let stem = std::path::Path::new(&model)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "model".to_string());
+    let output_path = |v| {
+        std::path::Path::new(&dir)
+            .join(format!("{stem}_{v}.json"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut targets: Vec<(usize, String)> = Vec::with_capacity(export_at.len());
+    for &v in &export_at {
+        let path = output_path(v);
+        for (flag, input) in [("--model", &model), ("--held-out", &held_out)] {
+            if same_path(input, &path) {
+                return Err(format!(
+                    "导出目标 {path:?} 与 {flag} 输入 {input:?} 指向同一个文件，拒绝覆盖输入"
+                )
+                .into());
+            }
+        }
+        targets.push((v, path));
+    }
+    let planned: Vec<_> = targets
+        .iter()
+        .map(|(_, path)| ("--export-at", path.as_str()))
+        .collect();
+    super::util::validate_output_paths(&planned)?;
+    for &v in vocabs.iter().chain(export_at.iter()) {
         if looks_like_k(v) {
-            println!(
-                "⚠️  本命令用总词表口径：{v} 看起来像 merges 数 K；若你指的是 K={v}，请写 {}",
-                k_to_vocab(v)
-            );
+            stderrln!(
+                "⚠️  本命令用普通词表口径：{v} 看起来像 merges 数 K；若你指的是 K={v}，请写 {}",
+                v.saturating_add(256)
+            )?;
         }
     }
 
@@ -86,22 +141,40 @@ pub fn run(args: Vec<String>) -> CliResult {
             validate: true,
         },
     )?;
-    let total_available = full.state().merges.len();
-    println!("== bbpe sweep（单次训练，扫描全部规模） ==");
-    println!(
-        "  模型: {} | 可用 merges {}（K_max）⟹ 最大总词表 {}",
-        model,
-        total_available,
-        k_to_vocab(total_available)
-    );
-    println!(
-        "  held-out: {} [{}] | 上限 {}",
-        held_out,
-        format,
-        human_bytes(max_bytes)
-    );
-    println!("  单位：『总词表』= 256 基础字节 + merges 数；K 列仅供对照");
-    println!();
+    let total_available = full.actual_merges();
+    let mut by_k = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for &v in &vocabs {
+        by_k.entry(vocab_to_k(v).min(total_available))
+            .or_default()
+            .push(v);
+    }
+    if !json {
+        stdoutln!("== bbpe sweep ==")?;
+        stdoutln!(
+            "  模型: {model} | 可用 merges {total_available}，最大普通词表 {}，原始训练目标（含 special）{}",
+            full.ordinary_vocab_size(),
+            full.target_vocab_size()
+                .map_or_else(|| "未记录".into(), |n| n.to_string()),
+        )?;
+        stdoutln!(
+            "  held-out: {held_out} [{format}] | 解析文本字节预算 {}（最后一整行可越界）",
+            human_bytes(max_bytes)
+        )?;
+        stdoutln!(
+            "  按实际 merges 升序，重复或钳制到同一规模的请求只测一次；相对提升以最小实际规模为基准。"
+        )?;
+        stdoutln!(
+            "{:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12} {:>12}  请求普通词表",
+            "普通词表",
+            "实际项数",
+            "special",
+            "ID 跨度",
+            "K",
+            "bytes/tok",
+            "相对最小提升",
+            "边际(每+1K)"
+        )?;
+    }
 
     // n3：临时截断模型交给 RAII 守卫 —— 原实现只在循环结束后删除，
     // 而 `st.save(...)?` / `--format` 非法等提前返回会把文件遗留在 /tmp。
@@ -112,40 +185,17 @@ pub fn run(args: Vec<String>) -> CliResult {
         .to_string_lossy()
         .to_string();
 
-    // 注意方向：bytes/token **越高越好**（每个 token 压进更多字节 ⟹ 同样文本需要更少 token）。
-    println!(
-        "{:>10} {:>10} {:>10} {:>10} {:>12} {:>12} {:>10}",
-        "总词表", "K", "bytes/tok", "汉字/tok~", "相对最小提升", "边际(每+1K)", "备注"
-    );
-    let mut first_bpt: Option<f64> = None;
-    let mut prev_bpt: Option<f64> = None;
-    let mut prev_k: Option<usize> = None;
+    let mut first_bpt = None;
+    let mut previous: Option<(usize, f64)> = None;
+    let mut results = Vec::new();
 
-    for &vocab in &vocabs {
+    for (k, requested) in by_k {
         check_cancel()?;
-        // 总词表 → merges 数；超出 K_max 自动钳制（truncate_to_k 内 min）
-        let k = vocab_to_k(vocab).min(total_available);
-
-        // 按 id 截断：new_id = 256 + i ⟹ 保留前 k 次合并（贪心前缀性质）。
-        // m6：改走 `cut_loaded` —— 直接 `truncate_to_k` + `save` 会让落盘模型的
-        // meta.train.actual_merges 仍是 K_max 的训练值（inspect 展示失真）。
-        // cut_loaded 同时修正 actual_merges 并记录 truncated_from 出身。
         let mut st = full.state().clone();
-        cut_loaded(&mut st, &tmp_str, k_to_vocab(k))?;
-        let actual_vocab = st.vocab.len();
+        // All requested values are > 256; cut_loaded clamps to 0 merges if needed.
+        cut_loaded_cancel(&mut st, &tmp_str, requested[0], Some(&cancel))?;
         let tok = BBPETokenizer::load(&tmp_str)?;
 
-        // 在 held-out 上编码，统计 bytes/token
-        let reader = match format.as_str() {
-            "jsonl" => CorpusReader::JsonlStaticText {
-                filepath: held_out.clone(),
-            },
-            "text" => CorpusReader::Text {
-                filepath: held_out.clone(),
-            },
-            // n3：清理已由 tmp 守卫负责
-            other => return Err(format!("未知 --format: {other}").into()),
-        };
         let mut bytes: u64 = 0;
         let mut tokens: u64 = 0;
         // R4-7：held-out 读取也走严格迭代器（IO 错误不再被当 EOF，否则
@@ -166,105 +216,89 @@ pub fn run(args: Vec<String>) -> CliResult {
             return Err("held-out 必须包含可严格编码的非空文本".into());
         }
         let bpt = bytes as f64 / tokens as f64;
-        if first_bpt.is_none() {
-            first_bpt = Some(bpt);
-        }
-        let rel = (bpt - first_bpt.unwrap()) / first_bpt.unwrap() * 100.0;
-        let marg = match (prev_bpt, prev_k) {
-            (Some(p), Some(pk)) if k > pk => (bpt - p) / p * 100.0 / ((k - pk) as f64 / 1000.0),
-            _ => f64::NAN,
-        };
-        let note = if k >= total_available { "= K_max" } else { "" };
-        println!(
-            "{:>10} {:>10} {:>10.4} {:>10.2} {:>11.2}% {:>11.3}% {:>10}",
-            actual_vocab,
-            k,
-            bpt,
-            bpt / 3.0, // 粗估：中文 1 汉字 = 3 字节
-            rel,
-            marg,
-            note
-        );
-        prev_bpt = Some(bpt);
-        prev_k = Some(k);
-    }
-    // n3：临时文件的清理交给 tmp 守卫（作用域结束时自动执行）
-    println!();
-    println!("  读法：bytes/token **越高越好**（每 token 覆盖更多字节 ⟹ 同文本需更少 token）。");
-    println!(
-        "        『边际』= 每增加 1K merges 带来的压缩率相对提升，衰减到 ~0.1%/1K 以下即进入拐点区；"
-    );
-    println!(
-        "        此时再加 K 只是线性增加 embedding 参数（+1K × d_model × 2）而几乎不改善压缩率。"
-    );
-
-    // ---------- 闭环：直接导出选定规模（不必手算 256+K 再敲 cut）----------
-    let dir = export_dir.clone().unwrap_or_else(|| {
-        std::path::Path::new(&model)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ".".to_string())
-    });
-    let stem = std::path::Path::new(&model)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "model".to_string());
-
-    if !export_at.is_empty() {
-        println!();
-        println!("== 导出 ==");
-        export_sequence(&export_at, &cancel, |v| {
-            let out = std::path::Path::new(&dir).join(format!("{stem}_{v}.json"));
-            let out_s = out.to_string_lossy().to_string();
-            super::cut::reject_source_output_alias(&model, &out_s)?;
-            ensure_parent(&out_s)?;
-            let mut st = BpeState::load_with_options(
-                &model,
-                LoadOptions {
-                    allow_legacy,
-                    validate: true,
-                },
+        let baseline = *first_bpt.get_or_insert(bpt);
+        let rel = (bpt - baseline) / baseline * 100.0;
+        let marginal = previous.map(|(prev_k, prev_bpt)| {
+            (bpt - prev_bpt) / prev_bpt * 100.0 / ((k - prev_k) as f64 / 1000.0)
+        });
+        if json {
+            results.push(serde_json::json!({
+                "requested_vocab_sizes": requested,
+                "ordinary_vocab_size": st.ordinary_vocab_size(),
+                "vocab_size": st.vocab_size(),
+                "actual_merges": k,
+                "special_token_count": st.special_token_count(),
+                "id_span": st.id_span(),
+                "target_vocab_size": st.target_vocab_size(),
+                "bytes": bytes,
+                "tokens": tokens,
+                "bytes_per_token": bpt,
+                "relative_improvement_pct": rel,
+                "marginal_improvement_pct_per_1k_merges": marginal,
+            }));
+        } else {
+            let marginal = marginal.map_or_else(|| "—".to_owned(), |m| format!("{m:.3}%"));
+            stdoutln!(
+                "{:>10} {:>10} {:>10} {:>10} {k:>10} {bpt:>10.4} {rel:>11.2}% {marginal:>12}  {requested:?}",
+                st.ordinary_vocab_size(),
+                st.vocab_size(),
+                st.special_token_count(),
+                st.id_span(),
             )?;
-            let k = super::cut::cut_loaded_cancel(&mut st, &out_s, v, Some(&cancel))?;
-            println!(
-                "  总词表 {}（256 + {} merges）⟹ {}",
-                k_to_vocab(k),
-                k,
-                out_s
-            );
-            if k_to_vocab(k) != v {
-                println!(
-                    "     ⚠️  源模型 merges 不足：请求 {} 被钳制到 {}（K_max = {}）",
-                    v,
-                    k_to_vocab(k),
-                    total_available
-                );
-            }
-            Ok(())
-        })?;
-        println!("  提示：也可直接 bbpe cut --model {model} --vocab <总词表> --output <路径>");
-    } else {
-        // 不导出也给出可直接复制的命令，杜绝单位心算
-        println!();
-        println!("  下一步（复制即用，单位已换算好）：");
-        for &v in &vocabs {
-            if v <= k_to_vocab(total_available) {
-                println!(
-                    "    bbpe cut --model {model} --vocab {v} --output {}/{stem}_{v}.json",
-                    dir
-                );
-            }
         }
-        let list = vocabs
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        println!("    或加 --export-at {list} 让本命令直接导出");
+        previous = Some((k, bpt));
     }
-    if export_at.is_empty() {
+    let mut exports = Vec::new();
+    if !targets.is_empty() {
+        let mut planned = targets.into_iter();
+        export_sequence(&export_at, &cancel, |v| {
+            let (_, path) = planned.next().expect("one preflighted path per request");
+            ensure_parent(&path)?;
+            let mut st = full.state().clone();
+            let k = super::cut::cut_loaded_cancel(&mut st, &path, v, Some(&cancel))?;
+            if json {
+                exports.push(serde_json::json!({
+                    "requested_vocab_size": v,
+                    "ordinary_vocab_size": st.ordinary_vocab_size(),
+                    "actual_merges": k,
+                    "vocab_size": st.vocab_size(),
+                    "special_token_count": st.special_token_count(),
+                    "id_span": st.id_span(),
+                    "target_vocab_size": st.target_vocab_size(),
+                    "path": path,
+                }));
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "  导出: 请求普通词表 {v} → 实际普通词表 {}（{k} merges），实际 {} 项、special {}、ID 跨度 {} → {path}",
+                    st.ordinary_vocab_size(),
+                    st.vocab_size(),
+                    st.special_token_count(),
+                    st.id_span()
+                )))
+            }
+        })?;
+    } else {
         check_cancel()?;
+        if !json {
+            stdoutln!(
+                "  bytes/token 越高，同一文本所需 token 越少；边际衡量每增加 1000 merges 的相对收益。"
+            )?;
+            stdoutln!(
+                "  加 --export-at N 可导出选定规模，或用 bbpe cut --model <模型> --vocab N --output <路径>。"
+            )?;
+        }
+    }
+    if json {
+        let value = serde_json::json!({
+            "model": model,
+            "held_out": held_out,
+            "max_bytes": max_bytes,
+            "budget_unit": "parsed_text_utf8_bytes",
+            "results": results,
+            "exports": exports,
+        });
+        super::util::write_json(&value)?;
     }
     Ok(())
 }
@@ -272,7 +306,7 @@ pub fn run(args: Vec<String>) -> CliResult {
 fn export_sequence(
     targets: &[usize],
     cancel: &crate::cancel::CancelToken,
-    mut export: impl FnMut(usize) -> CliResult,
+    mut export: impl FnMut(usize) -> Result<Option<String>, Box<dyn std::error::Error>>,
 ) -> CliResult {
     for (committed, &target) in targets.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -282,13 +316,22 @@ fn export_sequence(
             )
             .into());
         }
-        export(target).map_err(|error| -> Box<dyn std::error::Error> {
+        let summary = export(target).map_err(|error| -> Box<dyn std::error::Error> {
             format!(
                 "sweep 导出停止：{error}；已提交 {committed}/{} 个导出文件，已提交文件保留",
                 targets.len()
             )
             .into()
         })?;
+        if let Some(summary) = summary {
+            stdoutln!("{summary}").map_err(|error| {
+                format!(
+                    "sweep 导出停止：{error}；已提交 {}/{} 个导出文件，已提交文件保留",
+                    committed + 1,
+                    targets.len()
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -297,6 +340,7 @@ fn export_sequence(
 mod tests {
     use super::*;
     use crate::cancel::{CancelReason, CancelToken};
+    use crate::tokenizer::BpeState;
 
     #[test]
     fn export_commit_boundary_partial_and_final_cancel() {
@@ -327,7 +371,7 @@ mod tests {
                 )?;
                 committed.push(target);
                 cancel.cancel(CancelReason::User);
-                Ok(())
+                Ok(None)
             });
             assert_eq!(committed, vec![260]);
             assert!(BpeState::load(output.to_str().unwrap()).is_ok());

@@ -3,12 +3,333 @@
 // 命令行公共工具：单位换算、内存预算、数值解析、人类可读输出。
 //
 // ⚠️ **单位换算是本项目的历史坑**：sweep 曾以 merges 数 K 为单位，而 train/cut
-//    以总词表（256+K）为单位，同一份"100000"在两个工具里含义不同，文档被迫写了
-//    三处警告。现统一为**总词表**口径，且换算只允许经过本文件的 `vocab_to_k`。
+//    以普通词表（256+K）为单位，同一份"100000"在两个工具里含义不同，文档被迫写了
+//    三处警告。现统一为**普通词表**口径，且换算只允许经过本文件的 `vocab_to_k`。
 
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 
 pub type CliResult = Result<(), Box<dyn std::error::Error>>;
+
+// (选项名、值占位符、帮助描述)。用同一份定义检查参数次数和生成帮助。
+type OptionSpec = (&'static str, &'static str, &'static str);
+const LEGACY: OptionSpec = ("--allow-legacy-pattern", "", "允许旧模型回退到默认正则");
+const JSON: OptionSpec = ("--json", "", "stdout 输出单个 JSON 对象");
+const MODEL: OptionSpec = ("--model", "FILE", "模型文件（必填）");
+const FORMAT: OptionSpec = (
+    "--format",
+    "FORMAT",
+    "语料格式：jsonl（默认，使用 text 字段）或 text",
+);
+const HELD_OUT: OptionSpec = (
+    "--heldout-out",
+    "FILE",
+    "保留 held-out 语料；需要正 --heldout-rate",
+);
+const HELD_SEED: OptionSpec = ("--heldout-seed", "N", "held-out 随机种子，默认 43");
+
+fn command_spec(command: &str) -> Option<(&'static str, &'static str, &'static [OptionSpec])> {
+    Some(match command {
+        "train" => (
+            "--input FILE [选项]",
+            "bbpe train --input corpus.txt --format text --vocab 300 --output model.json",
+            &[
+                ("--input", "FILE", "训练语料（必填）"),
+                (
+                    "--output",
+                    "FILE",
+                    "模型输出，默认 output/vocab.json；成功后替换已有文件",
+                ),
+                FORMAT,
+                ("--vocab", "N", "目标普通词表（256 + merges），默认 100256"),
+                ("--min-frequency", "N", "合并最小频次，默认 2"),
+                ("--pattern", "REGEX", "预分词正则，默认使用内置正则"),
+                (
+                    "--sample-rate",
+                    "R",
+                    "训练采样率 (0,1]；旧名 --sampling-rate",
+                ),
+                (
+                    "--sample-seed",
+                    "N",
+                    "训练采样种子，默认 42；旧名 --sampling-seed",
+                ),
+                (
+                    "--heldout-rate",
+                    "R",
+                    "held-out 比率 [0,1)，默认 0；正比率需输出，省略训练率时训练剩余行",
+                ),
+                HELD_SEED,
+                HELD_OUT,
+                (
+                    "--sample-out",
+                    "FILE",
+                    "保留训练样本；需启用采样，成功后替换已有文件",
+                ),
+                (
+                    "--max-bytes",
+                    "N",
+                    "需启用采样；正物理字节预算（默认不限），允许最后一整行越界",
+                ),
+                JSON,
+            ],
+        ),
+        "sample" => (
+            "--input FILE --train-out FILE [选项]",
+            "bbpe sample --input corpus.jsonl --train-out sample.jsonl --rate 0.2",
+            &[
+                ("--input", "FILE", "源语料（必填）"),
+                (
+                    "--train-out",
+                    "FILE",
+                    "训练样本输出（必填）；成功后替换已有文件",
+                ),
+                ("--rate", "R", "训练采样率 [0,1]，默认 0.2"),
+                ("--seed", "N", "训练采样种子，默认 42"),
+                (
+                    "--heldout-rate",
+                    "R",
+                    "held-out 比率 [0,1]，默认 0；正比率需输出",
+                ),
+                (
+                    "--heldout-out",
+                    "FILE",
+                    "保留 held-out 语料；需要正 --heldout-rate，成功后替换已有文件",
+                ),
+                HELD_SEED,
+                (
+                    "--max-bytes",
+                    "N",
+                    "物理字节预算（默认不限），允许最后一整行越界；0 不读取",
+                ),
+                JSON,
+            ],
+        ),
+        "sweep" => (
+            "--model FILE --held-out FILE [选项]",
+            "bbpe sweep --model model.json --held-out dev.txt --format text --vocabs 257,260",
+            &[
+                MODEL,
+                ("--held-out", "FILE", "评估语料（必填）"),
+                FORMAT,
+                (
+                    "--vocabs",
+                    "N,...",
+                    "候选普通词表；默认 8448,16640,33024,49408,65792,98560,131328,150256",
+                ),
+                (
+                    "--export-at",
+                    "N,...",
+                    "导出这些普通词表；不可与输入冲突，其他已有目标会被替换",
+                ),
+                ("--export-dir", "DIR", "导出目录，默认源模型目录"),
+                (
+                    "--max-bytes",
+                    "N",
+                    "解析后文本 UTF-8 字节预算，默认 50 MiB；允许最后一行越界，0 无效",
+                ),
+                LEGACY,
+                JSON,
+            ],
+        ),
+        "cut" => (
+            "--model FILE --output FILE --vocab N [选项]",
+            "bbpe cut --model model.json --output small.json --vocab 257",
+            &[
+                MODEL,
+                (
+                    "--output",
+                    "FILE",
+                    "输出模型（必填）；不得与源模型同文件，其他已有目标会被替换",
+                ),
+                (
+                    "--vocab",
+                    "N",
+                    "目标普通词表（256 + merges，必填）；不足时按源模型最大规模导出",
+                ),
+                LEGACY,
+                JSON,
+            ],
+        ),
+        "inspect" => (
+            "MODEL [--validate-only] [--allow-legacy-pattern] [--json]\n      bbpe inspect --migrate IN OUT --pattern REGEX",
+            "bbpe inspect model.json --validate-only",
+            &[
+                ("--validate-only", "", "只校验，0 为通过，1 为失败"),
+                LEGACY,
+                JSON,
+                (
+                    "--migrate",
+                    "IN OUT",
+                    "迁移旧模型或修复空 pattern，与检查选项互斥；成功后替换非输入目标",
+                ),
+                (
+                    "--pattern",
+                    "REGEX",
+                    "仅迁移时必填，提供模型训练时使用的非空正则",
+                ),
+            ],
+        ),
+        "compare" => (
+            "--a MODEL --b MODEL [选项]",
+            "bbpe compare --a model.json --b small.json --at 10,100",
+            &[
+                ("--a", "MODEL", "模型 A（必填）"),
+                ("--b", "MODEL", "模型 B（必填）"),
+                (
+                    "--at",
+                    "N,...",
+                    "按合并次数（不含基础字节）比较前 N 项；默认 1000,10000,50000,100000,150000",
+                ),
+                LEGACY,
+                JSON,
+            ],
+        ),
+        "encode" => (
+            "--model FILE (--text TEXT | --file FILE) [选项]",
+            "bbpe encode --model model.json --text '你好' --json",
+            &[
+                MODEL,
+                ("--text", "TEXT", "待编码文本，可为空"),
+                ("--file", "FILE", "待编码的 UTF-8 文件"),
+                (
+                    "--allowed-special",
+                    "LIST",
+                    "逗号分隔的 special 白名单；all 放行全部",
+                ),
+                (
+                    "--all-special",
+                    "",
+                    "放行全部 special；默认一律按普通文本编码",
+                ),
+                LEGACY,
+                JSON,
+            ],
+        ),
+        "decode" => (
+            "--model FILE (--ids IDS | --ids-stdin) [--json | --raw]",
+            "bbpe encode --model model.json --text '你好' --json | bbpe decode --model model.json --ids-stdin --raw",
+            &[
+                MODEL,
+                ("--ids", "IDS", "逗号或空格分隔的整数，可为空"),
+                (
+                    "--ids-stdin",
+                    "",
+                    "从 stdin 读取含 ids 数组的 encode JSON 对象",
+                ),
+                ("--raw", "", "原样输出解码文本，不补行末换行（默认补换行）"),
+                LEGACY,
+                JSON,
+            ],
+        ),
+        _ => return None,
+    })
+}
+
+pub(super) fn is_version_flag(flag: &str) -> bool {
+    matches!(flag, "-V" | "--version")
+}
+
+pub(super) fn write_version() -> io::Result<()> {
+    write_stdout(concat!("bbpe ", env!("CARGO_PKG_VERSION")).as_bytes(), true)
+}
+
+pub(super) fn command_help(command: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let (usage, example, options) = command_spec(command)?;
+    let mut text = format!("用法: bbpe {command} {usage}\n\n选项:\n");
+    for (flag, values, description) in options {
+        writeln!(&mut text, "  {flag} {values}\t{description}").unwrap();
+    }
+    writeln!(
+        &mut text,
+        "  -h, --help\t显示此帮助\n  -V, --version\t查询程序版本\n\n示例: {example}"
+    )
+    .unwrap();
+    Some(text)
+}
+
+fn canonical_flag<'a>(command: &str, flag: &'a str) -> &'a str {
+    match (command, flag) {
+        ("train", "--sampling-rate") => "--sample-rate",
+        ("train", "--sampling-seed") => "--sample-seed",
+        _ => flag,
+    }
+}
+
+/// Check arity/duplicates before parsing values, or handle help/version.
+pub(super) fn check_args(
+    command: &str,
+    args: &[String],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if matches!(args, [flag] if is_version_flag(flag)) {
+        write_version()?;
+        return Ok(true);
+    }
+    let (_, example, options) = command_spec(command).expect("known command");
+    let fail = |msg: String| -> Box<dyn std::error::Error> {
+        format!("{msg}\n示例: {example}\n更多用法: bbpe {command} --help").into()
+    };
+    let is_option = |value: &str| {
+        matches!(value, "-h" | "--help")
+            || is_version_flag(value)
+            || options
+                .iter()
+                .any(|(flag, _, _)| *flag == canonical_flag(command, value))
+    };
+    let mut it = args.iter().map(String::as_str);
+    let mut seen = std::collections::HashMap::new();
+    let mut positional = false;
+    while let Some(flag) = it.next() {
+        if matches!(flag, "-h" | "--help") {
+            write_stdout(command_help(command).unwrap().as_bytes(), false)?;
+            return Ok(true);
+        }
+        if command == "inspect" && !flag.starts_with('-') {
+            if flag.is_empty() {
+                return Err(fail("模型文件路径不能为空".into()));
+            }
+            if positional {
+                return Err(fail(format!("多余位置参数 {flag:?}；只接受一个模型文件")));
+            }
+            positional = true;
+            continue;
+        }
+        let canonical = canonical_flag(command, flag);
+        let (_, values, _) = options
+            .iter()
+            .find(|(f, _, _)| *f == canonical)
+            .ok_or_else(|| fail(format!("未知参数: {flag}")))?;
+        if let Some(previous) = seen.insert(canonical, flag) {
+            return Err(fail(format!(
+                "参数 {flag} 重复（已指定 {previous}）；单值参数只能指定一次"
+            )));
+        }
+        for value_name in values.split_whitespace() {
+            let value = it
+                .next()
+                .ok_or_else(|| fail(format!("{flag} 需要参数 {value_name}")))?;
+            // Paths and numbers must not swallow options. Free text and
+            // regexes still accept literal option spellings (`--text --help`).
+            let path = matches!(value_name, "FILE" | "DIR" | "MODEL" | "IN" | "OUT");
+            let number = matches!(value_name, "N" | "R" | "N,..." | "IDS");
+            if (path || number && value_name != "IDS") && value.is_empty() {
+                return Err(fail(format!("{flag} 缺少参数 {value_name}；值不能为空")));
+            }
+            if (path || number || value_name == "FORMAT") && is_option(value) {
+                let literal = if path {
+                    format!("；字面文件名请写 ./{value}")
+                } else {
+                    String::new()
+                };
+                return Err(fail(format!(
+                    "{flag} 缺少参数 {value_name}；收到选项 {value}{literal}"
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// 初始化 tracing（只生效一次）。
 ///
@@ -65,7 +386,10 @@ pub fn sigint_cancel_token() -> std::sync::Arc<crate::cancel::CancelToken> {
             if let Err(e) = ctrlc::set_handler(move || {
                 t.cancel(crate::cancel::CancelReason::Signal);
             }) {
-                eprintln!("警告：无法注册 SIGINT handler（Ctrl+C 将直接终止进程）: {e}");
+                let _ = write_text_line(
+                    format_args!("警告：无法注册 SIGINT handler（Ctrl+C 将直接终止进程）: {e}"),
+                    true,
+                );
             }
             token
         })
@@ -78,35 +402,45 @@ pub const BASE_VOCAB: usize = 256;
 /// 经验内存系数：全内存精确训练的峰值 RSS ≈ `PEAK_MEM_FACTOR × 语料字节数`
 pub const PEAK_MEM_FACTOR: f64 = 9.2;
 
-/// 总词表 → merges 数 K。**唯一**的换算入口。
+/// 普通词表 → merges 数 K。**唯一**的换算入口。
 pub fn vocab_to_k(vocab: usize) -> usize {
     vocab.saturating_sub(BASE_VOCAB)
 }
 
-/// merges 数 K → 总词表
+/// merges 数 K → 普通词表
 pub fn k_to_vocab(k: usize) -> usize {
     k + BASE_VOCAB
 }
 
 /// 启发式：看起来像"merges 数"的整千数字。
-/// 总词表口径下 `256 + K` 几乎不可能是整千（100256 / 150256 …），
+/// 普通词表口径下 `256 + K` 几乎不可能是整千（100256 / 150256 …），
 /// 故整千值基本可以判定为用户沿用了旧的 K 口径 ⟹ 给一次提示即可。
 pub fn looks_like_k(v: usize) -> bool {
     v >= 1000 && v % 1000 == 0
 }
 
-/// 峰值 RSS（GB），读 /proc/self/status 的 VmHWM（Linux；其他平台返回 0）
-pub fn peak_rss_gb() -> f64 {
+fn parse_peak_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let mut fields = line.split_whitespace().skip(1);
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    (fields.next()? == "kB").then(|| kib.saturating_mul(1024))
+}
+
+/// 峰值 RSS（字节），读 /proc/self/status 的 VmHWM；不可用时返回 0。
+pub fn peak_rss_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|v| v.to_string()))
-        })
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0)
-        / 1_000_000.0
+        .and_then(|s| parse_peak_rss_bytes(&s))
+        .unwrap_or(0)
+}
+
+pub(super) fn bytes_to_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1_u64 << 30) as f64
+}
+
+/// 兼容旧的十进制 GB 读取方法；报告优先使用字节字段。
+pub fn peak_rss_gb() -> f64 {
+    peak_rss_bytes() as f64 / 1_000_000_000.0
 }
 
 /// 宿主机可用内存（字节），优先读取 MemAvailable，旧内核回退 MemTotal。
@@ -193,7 +527,7 @@ pub fn exceeds_memory_budget(train_bytes: u64, avail_bytes: Option<u64>) -> bool
 
 /// 人类可读字节数
 pub fn human_bytes(b: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b as f64;
     let mut i = 0;
     while v >= 1024.0 && i < U.len() - 1 {
@@ -248,26 +582,149 @@ pub fn same_path(a: &str, b: &str) -> bool {
             return ia == ib;
         }
     }
-    let norm = |p: &str| {
-        let absolute = std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
-        let mut resolved = std::path::PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    resolved.pop();
+    path_has_prefix(
+        &normalize_path(Path::new(a), |_| {}),
+        &normalize_path(Path::new(b), |_| {}),
+        true,
+    )
+}
+
+// Resolve existing prefixes before processing `..`, so a symlinked directory
+// names the same target as its real path even if the final output doesn't exist.
+fn normalize_path(path: &Path, mut visit_parent: impl FnMut(&Path)) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut resolved = PathBuf::new();
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                    resolved = canonical;
                 }
-                std::path::Component::CurDir => {}
-                other => {
-                    resolved.push(other.as_os_str());
-                    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
-                        resolved = canonical;
-                    }
+                if components.peek().is_some() {
+                    visit_parent(&resolved);
                 }
             }
         }
-        resolved
-    };
-    norm(a) == norm(b)
+    }
+    resolved
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path, exact: bool) -> bool {
+    let mut components = path.components();
+    for part in prefix.components() {
+        let Some(other) = components.next() else {
+            return false;
+        };
+        if part != other
+            && !(cfg!(windows) && part.as_os_str().eq_ignore_ascii_case(other.as_os_str()))
+        {
+            return false;
+        }
+    }
+    !exact || components.next().is_none()
+}
+
+/// Preflight a batch of planned file outputs without creating directories or
+/// files. Input aliases and run-time failures still belong to the caller.
+pub(crate) fn validate_output_paths(outputs: &[(&str, &str)]) -> Result<(), String> {
+    struct OutputPath<'a> {
+        flag: &'a str,
+        raw: &'a str,
+        normalized: PathBuf,
+        required_dirs: Vec<PathBuf>,
+        identity: Option<(u64, u64)>,
+    }
+    let needs_directory =
+        |file: &Path, dirs: &[PathBuf]| dirs.iter().any(|dir| path_has_prefix(dir, file, true));
+    let mut checked: Vec<OutputPath<'_>> = Vec::with_capacity(outputs.len());
+    for &(flag, raw) in outputs {
+        let path = Path::new(raw);
+        // Path components discard trailing separators and `.`; inspect the
+        // original spelling before using them to check the file target.
+        let tail = raw.rsplit(std::path::is_separator).next();
+        if matches!(tail, Some("" | "." | "..")) || path.file_name().is_none() {
+            return Err(format!(
+                "{flag} 输出路径 {raw:?} 必须是文件，不能是目录或空路径"
+            ));
+        }
+        if raw.contains('\0') {
+            return Err(format!("{flag} 输出路径 {raw:?} 包含 NUL 字符"));
+        }
+        let mut blocked_parent = None;
+        let mut required_dirs = Vec::new();
+        let normalized = normalize_path(path, |parent| {
+            // The raw path still traverses directories later removed by `..`.
+            required_dirs.push(parent.to_owned());
+            if blocked_parent.is_none()
+                && std::fs::metadata(parent)
+                    .or_else(|_| std::fs::symlink_metadata(parent))
+                    .is_ok_and(|m| !m.is_dir())
+            {
+                blocked_parent = Some(parent.to_owned());
+            }
+        });
+        if let Some(parent) = blocked_parent {
+            return Err(format!(
+                "{flag} 输出路径 {raw:?} 的父路径 {} 不是目录",
+                parent.display()
+            ));
+        }
+        let metadata = std::fs::metadata(&normalized).ok();
+        if metadata.as_ref().is_some_and(|m| m.is_dir()) {
+            return Err(format!("{flag} 输出路径 {raw:?} 是目录，必须指定文件"));
+        }
+        if needs_directory(&normalized, &required_dirs) {
+            return Err(format!(
+                "{flag} {raw:?} 的输出路径冲突：同一路径既是输出文件又需要用作目录"
+            ));
+        }
+        let identity = metadata.as_ref().and_then(file_identity);
+        for other in &checked {
+            let OutputPath {
+                flag: other_flag,
+                raw: other_raw,
+                normalized: other_path,
+                required_dirs: other_dirs,
+                identity: other_identity,
+            } = other;
+            if (identity.is_some() && identity == *other_identity)
+                || path_has_prefix(&normalized, other_path, true)
+            {
+                return Err(format!(
+                    "{flag} {raw:?} 与 {other_flag} {other_raw:?} 指向同一个输出文件"
+                ));
+            }
+            if path_has_prefix(&normalized, other_path, false)
+                || path_has_prefix(other_path, &normalized, false)
+            {
+                return Err(format!(
+                    "{flag} {raw:?} 与 {other_flag} {other_raw:?} 的输出路径存在祖先关系，不能同时作为文件"
+                ));
+            }
+            if needs_directory(&normalized, other_dirs)
+                || needs_directory(other_path, &required_dirs)
+            {
+                return Err(format!(
+                    "{flag} {raw:?} 与 {other_flag} {other_raw:?} 的输出路径冲突：其中一个输出文件需要用作目录"
+                ));
+            }
+        }
+        checked.push(OutputPath {
+            flag,
+            raw,
+            normalized,
+            required_dirs,
+            identity,
+        });
+    }
+    Ok(())
 }
 
 /// 解析逗号分隔的数值列表（`--vocabs 8448,16640` / `--at 1000,10000`）
@@ -332,6 +789,51 @@ pub fn temp_path(prefix: &str, suffix: &str) -> std::path::PathBuf {
     ))
 }
 
+fn write_output(mut writer: impl Write, bytes: &[u8], newline: bool) -> io::Result<()> {
+    writer.write_all(bytes)?;
+    if newline {
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
+}
+
+pub(super) fn write_stdout(bytes: &[u8], newline: bool) -> io::Result<()> {
+    write_output(io::stdout().lock(), bytes, newline)
+        .map_err(|err| io::Error::new(err.kind(), format!("写入 stdout 失败：{err}")))
+}
+
+/// Write one human-readable line, including its newline, without panicking on I/O errors.
+#[doc(hidden)] // Also shared by the thin executable entry points.
+pub fn write_text_line(args: std::fmt::Arguments<'_>, stderr: bool) -> io::Result<()> {
+    fn write_line(mut writer: impl Write, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        writeln!(writer, "{args}")?;
+        writer.flush()
+    }
+
+    let (stream, result) = if stderr {
+        ("stderr", write_line(io::stderr().lock(), args))
+    } else {
+        ("stdout", write_line(io::stdout().lock(), args))
+    };
+    result.map_err(|err| io::Error::new(err.kind(), format!("写入 {stream} 失败：{err}")))
+}
+
+macro_rules! stdoutln {
+    () => { $crate::cli::util::write_text_line(format_args!(""), false) };
+    ($($arg:tt)*) => { $crate::cli::util::write_text_line(format_args!($($arg)*), false) };
+}
+pub(super) use stdoutln;
+
+macro_rules! stderrln {
+    ($($arg:tt)*) => { $crate::cli::util::write_text_line(format_args!($($arg)*), true) };
+}
+pub(super) use stderrln;
+
+pub(super) fn write_json(value: &serde_json::Value) -> CliResult {
+    write_stdout(&serde_json::to_vec(value)?, true)?;
+    Ok(())
+}
+
 /// 刷新并关闭 BufWriter（把 IO 错误显式暴露出来，而不是靠 drop 静默吞掉）
 pub fn flush<W: Write>(w: &mut W) -> std::io::Result<()> {
     w.flush()
@@ -369,6 +871,45 @@ pub fn commit_staged_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdout_writer_propagates_final_flush_error_without_adding_newline() {
+        struct FlushFails(Vec<u8>);
+        impl Write for FlushFails {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let mut writer = FlushFails(Vec::new());
+        let err = write_output(&mut writer, b"a", false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(writer.0, b"a");
+    }
+
+    #[test]
+    fn output_directory_spelling_is_rejected_even_when_missing() {
+        for target in [
+            "",
+            ".",
+            "..",
+            "not-a-directory-yet/",
+            "not-a-directory-yet/.",
+            "not-a-directory-yet/..",
+        ] {
+            let error = validate_output_paths(&[("--output", target)]).unwrap_err();
+            assert!(
+                error.contains("--output") && error.contains("必须是文件"),
+                "{error}"
+            );
+        }
+        #[cfg(windows)]
+        assert!(validate_output_paths(&[("--output", "not-a-directory-yet\\")]).is_err());
+    }
 
     #[test]
     fn r6_1_available_ram_fallback_four_cases() {
@@ -434,7 +975,7 @@ mod tests {
     fn unit_conversion_matches_train_sweep_cut() {
         assert_eq!(vocab_to_k(100_256), 100_000);
         assert_eq!(k_to_vocab(100_000), 100_256);
-        // 防御：总词表小于 256 时饱和到 0，不允许下溢把 usize 打爆
+        // 防御：普通词表小于 256 时饱和到 0，不允许下溢把 usize 打爆
         assert_eq!(vocab_to_k(0), 0);
         assert_eq!(vocab_to_k(256), 0);
     }
@@ -446,7 +987,7 @@ mod tests {
         assert!(looks_like_k(100_000));
         assert!(looks_like_k(150_000));
         assert!(looks_like_k(8_000));
-        // 总词表口径下 256+K 几乎不可能是整千
+        // 普通词表口径下 256+K 几乎不可能是整千
         assert!(!looks_like_k(100_256));
         assert!(!looks_like_k(150_256));
         assert!(!looks_like_k(8_448));
@@ -465,8 +1006,17 @@ mod tests {
     #[test]
     fn human_readable_bytes() {
         assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1024), "1.00 KB");
-        assert_eq!(human_bytes(50 << 20), "50.00 MB");
+        assert_eq!(human_bytes(1024), "1.00 KiB");
+        assert_eq!(human_bytes(50 << 20), "50.00 MiB");
+        assert_eq!(human_bytes(1 << 30), "1.00 GiB");
+    }
+
+    #[test]
+    fn peak_rss_uses_kernel_kib_then_reports_gib() {
+        let rss = parse_peak_rss_bytes("VmRSS: 10 kB\nVmHWM: 1048576 kB\n").unwrap();
+        assert_eq!(rss, 1 << 30);
+        assert_eq!(bytes_to_gib(rss), 1.0);
+        assert_eq!(parse_peak_rss_bytes("VmHWM: 8 MB\n"), None);
     }
 
     // R4-1：预检判定抽为纯函数后，阈值可注入 ⟹ 边界可确定性覆盖。

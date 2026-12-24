@@ -1,6 +1,6 @@
 // tests/model_contract_test.rs
 //
-// 模型契约 v1 的验收测试。
+// 模型契约 v1 的验收测试（docs/v2输入输出标准规范技术方案.md §11）。
 //
 //   T-1 元信息往返         T-2 V1–V5 各一条违规模型必须报错（非静默）
 //   T-3 v0 旧格式迁移      T-4 format_version 不兼容
@@ -663,6 +663,262 @@ fn t8b_special_tokens_roundtrip_and_boundary() {
         .expect("截断后的 state 必须仍通过 V1–V5（special 已重新注入 vocab）");
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ux24_completed_model_is_unchanged_by_setter_until_reset() {
+    use bbpe_rs::pre_tokenizer::{DEFAULT_MAX_CHUNK_BYTES, DEFAULT_PATTERN, PreTokenizer};
+
+    for (text, expected_ids) in [("ab\nab\n", vec![256]), ("a\nb\n", vec![97, 98])] {
+        let corpus = tmp_path("ux24_setter_corpus", "txt");
+        let before = tmp_path("ux24_before_setter", "json");
+        let after = tmp_path("ux24_after_setter", "json");
+        std::fs::write(&corpus, text).unwrap();
+        let reader = CorpusReader::Text {
+            filepath: corpus.to_string_lossy().into_owned(),
+        };
+        let mut trainer = BBPETrainer::new(TrainerConfig::new(300), None).unwrap();
+        trainer.train(&reader).unwrap();
+        assert!(trainer.is_trained());
+        trainer.save(before.to_str().unwrap()).unwrap();
+
+        trainer.set_pre_tokenizer(PreTokenizer::with_max_chunk_bytes("(?s).", 1).unwrap());
+        assert!(trainer.is_trained());
+        trainer.save(after.to_str().unwrap()).unwrap();
+
+        let original = BBPETokenizer::load(before.to_str().unwrap()).unwrap();
+        let unchanged = BBPETokenizer::load(after.to_str().unwrap()).unwrap();
+        let orig = original.state();
+        let same = unchanged.state();
+        assert_eq!(same.pre_tokenizer_pattern, DEFAULT_PATTERN);
+        assert_eq!(same.pre_tokenizer_pattern, orig.pre_tokenizer_pattern);
+        assert_eq!(same.max_chunk_bytes, DEFAULT_MAX_CHUNK_BYTES);
+        assert_eq!(same.max_chunk_bytes, orig.max_chunk_bytes);
+        assert_eq!(same.vocab, orig.vocab);
+        assert_eq!(same.merges, orig.merges);
+        let train_meta = |state: &BpeState| {
+            serde_json::to_value(state.meta.as_ref().unwrap().train.as_ref().unwrap()).unwrap()
+        };
+        assert_eq!(train_meta(same), train_meta(orig));
+        assert_eq!(
+            original.encode_ordinary_checked("ab").unwrap(),
+            expected_ids
+        );
+        assert_eq!(
+            unchanged.encode_ordinary_checked("ab").unwrap(),
+            expected_ids
+        );
+
+        trainer.reset().unwrap();
+        assert!(!trainer.is_trained());
+        trainer.train(&reader).unwrap();
+        trainer.save(after.to_str().unwrap()).unwrap();
+        let retrained = BBPETokenizer::load(after.to_str().unwrap()).unwrap();
+        assert_eq!(retrained.state().pre_tokenizer_pattern, "(?s).");
+        assert_eq!(retrained.state().max_chunk_bytes, 1);
+        assert_eq!(train_meta(retrained.state())["max_chunk_bytes"], 1);
+        assert_eq!(retrained.actual_merges(), 0);
+        assert_eq!(retrained.encode_ordinary_checked("ab").unwrap(), [97, 98]);
+
+        for file in [corpus, before, after] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fur24_empty_pattern_is_rejected_without_changing_the_model() {
+    use bbpe_rs::BbpeError;
+    use bbpe_rs::pre_tokenizer::PreTokenizer;
+
+    assert!(PreTokenizer::new("").is_err());
+    let mut state = train_small(8, 2);
+    let tokenizer = BBPETokenizer::from_state(state.clone()).unwrap();
+    let expected = tokenizer.encode_ordinary_checked("a!\n").unwrap();
+    assert!(matches!(
+        tokenizer.with_pattern(""),
+        Err(BbpeError::InvalidRuntimeConfig(_))
+    ));
+    assert_eq!(
+        tokenizer.state().pre_tokenizer_pattern,
+        state.pre_tokenizer_pattern
+    );
+    assert_eq!(tokenizer.encode_ordinary_checked("a!\n").unwrap(), expected);
+
+    // Nonempty, syntactically valid patterns are allowed; coverage depends on the input.
+    let partial = tokenizer.with_pattern("[a-z]+").unwrap();
+    partial.state().validate().unwrap();
+    assert!(partial.encode_ordinary_checked("a").is_ok());
+    assert!(matches!(
+        partial.encode_ordinary_checked("a!"),
+        Err(BbpeError::PreTokenize(_))
+    ));
+
+    let path = tmp_path("fur24_empty_pattern", "json");
+    state.save(path.to_str().unwrap()).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    state.pre_tokenizer_pattern.clear();
+    let error = state.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("V4") && error.contains("--migrate"),
+        "{error}"
+    );
+    assert!(state.save(path.to_str().unwrap()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // An already published empty-pattern file stays readable only for diagnosis and repair.
+    let mut model: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    model["pre_tokenizer_pattern"] = "".into();
+    std::fs::write(&path, serde_json::to_vec(&model).unwrap()).unwrap();
+    let opts = LoadOptions {
+        allow_legacy: true,
+        validate: false,
+    };
+    let diagnostic = BpeState::load_with_options(path.to_str().unwrap(), opts.clone()).unwrap();
+    assert!(diagnostic.pre_tokenizer_pattern.is_empty());
+    assert!(!diagnostic.legacy_pattern_fallback);
+    assert!(BBPETokenizer::load_with_options(path.to_str().unwrap(), opts).is_err());
+    let error = BpeState::load(path.to_str().unwrap())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("--migrate"), "{error}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ux24_checked_batch_reports_first_input_index_and_utf8_byte_offset() {
+    use bbpe_rs::{BatchEncodeError, BbpeError};
+
+    let tokenizer = BBPETokenizer::from_state(train_small(8, 2))
+        .unwrap()
+        .with_pattern(r"[\p{L}]+")
+        .unwrap();
+    let normal = tokenizer.encode_ordinary_checked("ab").unwrap();
+    assert_eq!(
+        tokenizer
+            .encode_ordinary_batch_checked(vec!["ab", ""])
+            .unwrap(),
+        vec![normal, Vec::new()]
+    );
+    assert!(
+        tokenizer
+            .encode_ordinary_batch_checked(vec![])
+            .unwrap()
+            .is_empty()
+    );
+    let err = tokenizer
+        .encode_ordinary_batch_checked(vec!["ab", "", "中!", "!"])
+        .unwrap_err();
+    assert_eq!(err.index(), Some(2));
+    let BatchEncodeError::Item {
+        source: BbpeError::PreTokenize(message),
+        ..
+    } = err
+    else {
+        panic!("应返回带原始预分词错误的批次下标: {err:?}");
+    };
+    assert!(message.contains("字节 3..4"), "{message}");
+    // 既有返回类型与尽力语义保留：非法的第三条仍返回已编码的前缀。
+    let legacy: Vec<Vec<i32>> = tokenizer.encode_ordinary_batch(vec!["ab", "", "中!", "!"]);
+    assert_eq!(legacy[2], tokenizer.encode_ordinary_checked("中").unwrap());
+    assert!(legacy[1].is_empty() && legacy[3].is_empty());
+}
+
+#[test]
+fn ux24_model_sizes_distinguish_entries_from_sparse_id_span() {
+    let corpus = tmp_path("ux24_size_corpus", "txt");
+    let model = tmp_path("ux24_size_model", "json");
+    std::fs::write(&corpus, "abab\nabab\n").unwrap();
+    let reader = CorpusReader::Text {
+        filepath: corpus.to_string_lossy().into_owned(),
+    };
+    let mut config = TrainerConfig::new(300);
+    config.special_tokens = vec!["<X>".into(), "<Y>".into()];
+    let mut trainer = BBPETrainer::new(config, None).unwrap();
+    trainer.train(&reader).unwrap();
+    trainer.save(model.to_str().unwrap()).unwrap();
+    let original = BBPETokenizer::load(model.to_str().unwrap()).unwrap();
+    let cut = original.cut_to_merges(1).unwrap();
+    for (tokenizer, merges) in [(&original, 2), (&cut, 1)] {
+        assert_eq!(tokenizer.actual_merges(), merges);
+        assert_eq!(tokenizer.ordinary_vocab_size(), 256 + merges);
+        assert_eq!(tokenizer.special_token_count(), 2);
+        assert_eq!(tokenizer.vocab_size(), 258 + merges);
+        assert_eq!(tokenizer.target_vocab_size(), Some(300));
+        assert_eq!(tokenizer.id_span(), 300);
+        let state = tokenizer.state();
+        assert_eq!(state.special_tokens["<X>"], 298);
+        assert_eq!(state.special_tokens["<Y>"], 299);
+        let ids = tokenizer
+            .encode_checked("<Y>", &HashSet::new(), true)
+            .unwrap()
+            .ids;
+        assert_eq!(ids, [299]);
+        assert_eq!(tokenizer.decode(&ids).unwrap(), "<Y>");
+    }
+    let train_meta = |state: &BpeState| {
+        serde_json::to_value(state.meta.as_ref().unwrap().train.as_ref().unwrap()).unwrap()
+    };
+    let mut expected_meta = train_meta(original.state());
+    assert!(expected_meta.get("truncated_from").is_none());
+    expected_meta["truncated_from"] = 300.into();
+    // 超范围请求是截断 no-op：词表、规则和 meta 都保持原样，不伪造 cut 来源。
+    let clamped = original.cut_to_merges(usize::MAX).unwrap();
+    assert_eq!(clamped.state().merges, original.state().merges);
+    assert_eq!(clamped.state().vocab, original.state().vocab);
+    assert_eq!(train_meta(clamped.state()), train_meta(original.state()));
+
+    let path = model.to_str().unwrap();
+    let mut direct = original.state().clone();
+    assert_eq!(direct.truncate_to_k(original.actual_merges()), 2);
+    assert_eq!(train_meta(&direct), train_meta(original.state()));
+    assert_eq!(direct.truncate_to_k(1), 1);
+    assert_eq!(direct.format, original.state().format);
+    assert_eq!(direct.format_version, original.state().format_version);
+    direct.save(path).unwrap();
+    let reloaded = BpeState::load(path).unwrap();
+    expected_meta["actual_merges"] = 1.into();
+    assert_eq!(train_meta(&reloaded), expected_meta);
+    assert_eq!(train_meta(cut.state()), expected_meta);
+    assert_eq!(reloaded.merges, cut.state().merges);
+    assert_eq!(reloaded.special_tokens, original.state().special_tokens);
+    assert_eq!(reloaded.format_version, Some(FORMAT_VERSION));
+
+    let inspect = std::process::Command::new(env!("CARGO_BIN_EXE_bbpe"))
+        .args(["inspect", path, "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success(), "{inspect:?}");
+    let report: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(report["actual_merges"], 1);
+    assert_eq!(report["meta"]["train"], expected_meta);
+    assert_eq!(report["ordinary_vocab_size"], 257);
+    assert_eq!(report["vocab_size"], 259);
+    assert_eq!(report["id_span"], 300);
+
+    let mut direct = reloaded;
+    assert_eq!(direct.truncate_to_k(0), 0);
+    expected_meta["actual_merges"] = 0.into();
+    assert_eq!(train_meta(&direct), expected_meta);
+    // 已经是 0 merge 时再次请求任意 k 也必须保持完整 state/meta 不变。
+    let zero_meta = train_meta(&direct);
+    assert_eq!(direct.truncate_to_k(usize::MAX), 0);
+    assert_eq!(train_meta(&direct), zero_meta);
+    assert_eq!(direct.special_tokens, original.state().special_tokens);
+    direct.validate().unwrap();
+
+    cut.save_with_options(path, SaveOptions { no_meta: true })
+        .unwrap();
+    let mut no_meta = BpeState::load(path).unwrap();
+    assert_eq!(no_meta.target_vocab_size(), None);
+    assert_eq!(no_meta.actual_merges(), 1);
+    assert_eq!(no_meta.truncate_to_k(0), 0);
+    assert!(no_meta.meta.is_none());
+    assert_eq!(no_meta.id_span(), 300);
+    for file in [corpus, model] {
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 // =========================================================

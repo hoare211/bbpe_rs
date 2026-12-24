@@ -9,6 +9,7 @@
 - beam 重排/复制后状态跟随序列内容，而不是行号
 - 重复调用幂等
 - 掩码与 Rust `get_valid_continuations` 一致
+- 外部停止可能截断合法前导开始的字符
 - 长 bridge 链（多字节字符跨 token）不被误判
 - 真实 `model.generate` 流程（greedy + beam）
 - GPU 一致性（`gpu` 标记，仅在显式选择时运行；无设备即失败）
@@ -119,6 +120,26 @@ def test_repeated_calls_are_idempotent(tok):
     state2 = proc.pending_bytes[0]
     assert (state1, state2) == (1, 1)
     assert torch.equal(torch.isfinite(first), torch.isfinite(second))
+
+
+def test_externally_stopped_generation_can_end_mid_character(tok):
+    import torch
+
+    proc = _proc(tok)
+    ids = torch.tensor([[97]], dtype=torch.long)  # a
+    vocab = tok._core.id_span
+    scores = torch.zeros(1, vocab)
+    scores[0, 228] = 1  # 0xE4，三字节字符的合法前导
+    next_id = proc(ids, scores).argmax(dim=-1, keepdim=True)
+    assert next_id.item() == 228
+    ids = torch.cat((ids, next_id), dim=1)
+    assert tok.decode(ids[0].tolist()) == "a�"  # 外部长度上限在此刻停止
+
+    # 若还有生成步骤，下一个 token 必须符合挂起状态。
+    continued = proc(ids, torch.zeros(1, vocab))
+    assert proc.pending_bytes[0] == 2
+    assert not torch.isfinite(continued[0, 97])
+    assert torch.isfinite(continued[0, 0xB8])
 
 
 def test_long_valid_bridge_chain_has_no_false_violation(tok):

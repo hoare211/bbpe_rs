@@ -1,14 +1,17 @@
 use pyo3::create_exception;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};
 
 // R6-1 P2：程序化取消 / 超时使用独立异常类型，便于用户与 KeyboardInterrupt 区分。
 // 信号路径仍原样返回 signal handler 抛出的 PyErr。
 create_exception!(bbpe_tokenizer.bbpe_rs, TrainingCancelled, PyRuntimeError);
+create_exception!(bbpe_tokenizer.bbpe_rs, CorpusFileError, PyRuntimeError);
+create_exception!(bbpe_tokenizer.bbpe_rs, ModelLoadError, PyValueError);
+create_exception!(bbpe_tokenizer.bbpe_rs, ModelSaveError, PyRuntimeError);
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -17,12 +20,12 @@ use std::time::{Duration, Instant};
 use crate::cancel::{CancelReason, CancelToken};
 use crate::cli::util::{
     PEAK_MEM_FACTOR, TempFileGuard, available_ram_bytes, ensure_parent, exceeds_memory_budget,
-    human_bytes, same_path, temp_path,
+    human_bytes, same_path, temp_path, validate_output_paths,
 };
 use crate::compare::{CompareReport, DEFAULT_AT, compare_states};
 use crate::error::BbpeError;
 use crate::pre_tokenizer::PreTokenizer;
-use crate::sampling::{SampleParams, sample_lines, sample_lines_cancel};
+use crate::sampling::{SampleOperation, SampleParams, sample_lines_with_context};
 use crate::tokenizer::{BBPETokenizer, BpeState, LoadOptions, SamplingMeta, SaveOptions};
 use crate::trainer::BBPETrainer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -34,7 +37,11 @@ use crate::trainer::{RuntimeConfig, TrainerConfig};
 
 use crate::tokenizer::Encoding as RustEncoding;
 
-// 重命名 Python 暴露的结构体，实现与底层解耦
+/// 编码结果，包含只读 `ids`、`tokens` 和 `offsets` 属性。
+///
+/// `offsets` 是原文 UTF-8 的半开字节区间，不是 Python 字符下标。
+/// `tokens` 仅用于展示：一个 token 可能只含半个 UTF-8 字符，此时显示替换字符。
+/// 要还原原文，请调用 `tokenizer.decode(result.ids)`，不要拼接 `tokens`。
 #[pyclass(name = "Encoding", module = "bbpe_tokenizer.bbpe_rs", get_all)]
 pub struct PyEncoding {
     pub ids: Vec<i32>,
@@ -102,6 +109,9 @@ impl PyPreTokenizer {
     #[new]
     #[pyo3(signature = (pattern, max_chunk_bytes=None))]
     fn new(pattern: &str, max_chunk_bytes: Option<usize>) -> PyResult<Self> {
+        if pattern.is_empty() {
+            return Err(PyValueError::new_err("预分词 pattern 不能为空"));
+        }
         let inner = match max_chunk_bytes {
             Some(n) => PreTokenizer::with_max_chunk_bytes(pattern, n),
             None => PreTokenizer::new(pattern),
@@ -185,6 +195,9 @@ impl PyTrainerConfig {
             PyPatternFlavor::Llama3() => crate::pre_tokenizer::PATTERN_LLAMA3.to_string(),
             PyPatternFlavor::Custom { pattern } => pattern.clone(),
         };
+        if pattern_str.is_empty() {
+            return Err(PyValueError::new_err("预分词 pattern 不能为空"));
+        }
         slf.inner.pre_tokenizer_pattern = pattern_str;
         Ok(slf)
     }
@@ -338,12 +351,113 @@ impl PyLineIter {
     }
 }
 
-/// 两个 Reader 类共用的行迭代构造（错误映射只此一处）。
+/// 核心以 UTF-8 字符串保存路径；转换时不能损失字节或修改路径。
+struct PyPath(String);
+
+impl FromPyObject<'_, '_> for PyPath {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
+        if let Ok(path) = ob.cast::<PyString>() {
+            return Ok(Self(path.to_str()?.to_owned()));
+        }
+        let path = ob.py().import("os")?.call_method1("fspath", (ob,))?;
+        let path = path.cast::<PyString>().map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err("路径应为 str 或返回 str 的 os.PathLike")
+        })?;
+        Ok(Self(path.to_str()?.to_owned()))
+    }
+}
+
+fn corpus_file_error(path: &str, e: impl std::fmt::Display) -> PyErr {
+    CorpusFileError::new_err(format!(
+        "读取语料 {path:?} 失败（IO 错误）：{e}。请检查文件路径与读权限。"
+    ))
+}
+
+fn preflight_sample_outputs(src: &str, outputs: &[(&str, &str)]) -> PyResult<()> {
+    for &(flag, path) in outputs {
+        if same_path(src, path) {
+            return Err(PyValueError::new_err(format!(
+                "{flag} {path:?} 不能指向原始输入语料 {src:?}"
+            )));
+        }
+    }
+    validate_output_paths(outputs).map_err(PyValueError::new_err)
+}
+
+fn sample_output_error(
+    action: &str,
+    path: &std::path::Path,
+    error: impl std::fmt::Display,
+) -> PyErr {
+    PyRuntimeError::new_err(format!(
+        "{action}失败：采样输出 {}：{error}。请检查目标的父目录是否存在且可写。",
+        path.display()
+    ))
+}
+
+fn create_sample_staging(path: &std::path::Path) -> PyResult<(File, PathBuf)> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| PyValueError::new_err("采样路径不是 UTF-8"))?;
+    crate::tokenizer::create_staging_file(s)
+        .map_err(|e| sample_output_error("创建暂存文件", path, e))
+}
+
+fn sample_io_error(
+    operation: SampleOperation,
+    error: std::io::Error,
+    input: &str,
+    train: &std::path::Path,
+    heldout: Option<&std::path::Path>,
+) -> PyErr {
+    use SampleOperation::*;
+    match operation {
+        Cancel => PyRuntimeError::new_err(error.to_string()),
+        Validate => PyValueError::new_err(error.to_string()),
+        Read => corpus_file_error(input, error),
+        WriteTrain => sample_output_error("写入暂存文件", train, error),
+        FlushTrain => sample_output_error("刷新暂存文件", train, error),
+        WriteHeldout | FlushHeldout => sample_output_error(
+            if operation == WriteHeldout {
+                "写入暂存文件"
+            } else {
+                "刷新暂存文件"
+            },
+            heldout.expect("held-out 写入需要输出路径"),
+            error,
+        ),
+    }
+}
+
+fn corpus_file_size(reader: &CorpusReader) -> PyResult<u64> {
+    let path = reader.filepath();
+    let metadata = std::fs::metadata(path).map_err(|e| corpus_file_error(path, e))?;
+    // FIFO 等非普通文件仍可由 reader 消费，只是不提供可用的长度。
+    if metadata.is_dir() {
+        return Err(corpus_file_error(path, "目标是目录，请提供语料文件"));
+    }
+    Ok(metadata.len())
+}
+
+/// 两个 Reader 类共用的行迭代构造。
 fn iter_lines_of(reader: &CorpusReader) -> PyResult<PyLineIter> {
+    // File::open 在部分平台允许打开目录，随后才发生读取错误。
+    corpus_file_size(reader)?;
     reader
         .iter_lines()
         .map(|inner| PyLineIter { inner })
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        .map_err(|e| corpus_file_error(reader.filepath(), e))
+}
+
+fn model_save_error(path: &str, error: BbpeError) -> PyErr {
+    match error {
+        BbpeError::IoError(_) => ModelSaveError::new_err(format!(
+            "保存模型到 {path:?} 失败：{error}。请先创建父目录，并检查写权限。"
+        )),
+        _ => PyRuntimeError::new_err(error.to_string()),
+    }
 }
 
 #[pyclass(name = "TextFileReader", module = "bbpe_tokenizer.bbpe_rs")]
@@ -353,10 +467,10 @@ pub struct PyTextFileReader {
 #[pymethods]
 impl PyTextFileReader {
     #[new]
-    pub fn new(filepath: &str) -> Self {
+    fn new(filepath: PyPath) -> Self {
         Self {
             inner: CorpusReader::Text {
-                filepath: filepath.to_string(),
+                filepath: filepath.0,
             },
         }
     }
@@ -378,9 +492,10 @@ impl PyTextFileReader {
         self.inner.kind()
     }
 
+    /// 语料字节数；找不到文件或路径指向目录时抛 CorpusFileError。
     #[getter]
-    fn file_size(&self) -> u64 {
-        self.inner.file_size()
+    fn file_size(&self) -> PyResult<u64> {
+        corpus_file_size(&self.inner)
     }
 }
 
@@ -392,20 +507,20 @@ pub struct PyJsonlFileReader {
 #[pymethods]
 impl PyJsonlFileReader {
     #[staticmethod]
-    pub fn static_text(filepath: &str) -> Self {
+    fn static_text(filepath: PyPath) -> Self {
         Self {
             inner: CorpusReader::JsonlStaticText {
-                filepath: filepath.to_string(),
+                filepath: filepath.0,
             },
         }
     }
 
     #[staticmethod]
     #[pyo3(signature = (filepath, separator="\n"))]
-    pub fn static_conversations(filepath: &str, separator: &str) -> Self {
+    fn static_conversations(filepath: PyPath, separator: &str) -> Self {
         Self {
             inner: CorpusReader::JsonlStaticConversations {
-                filepath: filepath.to_string(),
+                filepath: filepath.0,
                 sep: separator.to_string(),
             },
         }
@@ -421,7 +536,7 @@ impl PyJsonlFileReader {
     /// 不同结果——这与项目"确定性/可复现"的底线直接冲突。
     /// 改为接收 `PyDict` 并按插入序遍历，顺序即用户书写顺序。
     #[staticmethod]
-    pub fn dynamic(filepath: &str, schema: &Bound<'_, PyDict>) -> PyResult<Self> {
+    fn dynamic(filepath: PyPath, schema: &Bound<'_, PyDict>) -> PyResult<Self> {
         let mut schema_rules = Vec::new();
         for (_key, value) in schema.iter() {
             let (path, ty): (String, String) = value.extract()?;
@@ -432,7 +547,7 @@ impl PyJsonlFileReader {
 
         Ok(Self {
             inner: CorpusReader::JsonlDynamic {
-                filepath: filepath.to_string(),
+                filepath: filepath.0,
                 schema_rules,
             },
         })
@@ -454,9 +569,10 @@ impl PyJsonlFileReader {
         self.inner.kind()
     }
 
+    /// 语料字节数；找不到文件或路径指向目录时抛 CorpusFileError。
     #[getter]
-    fn file_size(&self) -> u64 {
-        self.inner.file_size()
+    fn file_size(&self) -> PyResult<u64> {
+        corpus_file_size(&self.inner)
     }
 }
 
@@ -523,15 +639,27 @@ fn is_main_thread(py: Python<'_>) -> bool {
 
 // ---------------- R6-1 P1：worker 线程 + 主线程信号泵 ----------------
 
+enum PyTrainError {
+    Core(BbpeError),
+    Binding(PyErr),
+}
+
+impl From<PyErr> for PyTrainError {
+    fn from(error: PyErr) -> Self {
+        Self::Binding(error)
+    }
+}
+
 /// 采样/预检/训练**整体**在 worker 内完成，主线程信号泵覆盖全流程。
 /// 临时样本文件的 `TempFileGuard` 是 worker 的局部变量，worker 结束时
 /// （成功 / 失败 / 取消）自动 drop —— 不依赖 `wait_cleanup()` 回压。
 type TrainOutcome = (
-    Result<(), BbpeError>,
+    Result<(), PyTrainError>,
     BBPETrainer,
     Arc<CorpusStats>,
     Option<SamplingMeta>, // 只在训练成功时据实写入 G1 出身信息
     bool,                 // precheck_skipped：可用内存读不到，需主线程告警
+    Vec<PathBuf>,         // 采样已提交的路径，训练失败时需说明仍保留
     Instant,
 );
 
@@ -539,8 +667,16 @@ type TrainOutcome = (
 /// 「训练已取消、状态已丢弃」。两种情况都不存在可保存的半截 state。
 ///
 /// 取消后不 join worker（让几十 GB 训练态在后台释放），句柄暂存在 `cleanup`，
-/// 由 `wait_cleanup()` 或下一次 `train()`/`reset()` 回填压，避免旧状态与
+/// 由 `wait_cleanup()` 或下一次 `train()`/`reset()` 回压，避免旧状态与
 /// 新一轮训练同时占据内存导致双份峰值 OOM。
+///
+/// `TrainerConfig.with_*` / `RuntimeConfig.with_*` 原地修改并返回同一对象；
+/// 构造训练器时复制配置快照。建议按关键字传训练选项：
+/// `trainer.train(reader, sample_rate=1.0, max_bytes=1024)`。
+///
+/// 普通输入错误（如文件不存在）可修正 reader 后直接重试。成功完成（即使
+/// 0 次合并）后必须先 `reset()` 再训练。取消或超时返回不代表后台已经释放
+/// 资源，可用 `wait_cleanup()` 等待；再训练需 `reset()` 并换一个令牌。
 #[pyclass(name = "BBPETrainer", module = "bbpe_tokenizer.bbpe_rs")]
 pub struct PyBBPETrainer {
     inner: Mutex<Option<BBPETrainer>>,
@@ -1337,7 +1473,7 @@ impl PyBBPETrainer {
                         sample_seed=42, max_bytes=None, oom_precheck=None,
                         heldout_rate=0.0, heldout_seed=43, heldout_out=None,
                         sample_out=None))]
-    pub fn train(
+    fn train(
         &self,
         py: Python<'_>,
         reader: PyReaderInput,
@@ -1349,12 +1485,14 @@ impl PyBBPETrainer {
         oom_precheck: Option<bool>,
         heldout_rate: f64,
         heldout_seed: u64,
-        heldout_out: Option<String>,
-        sample_out: Option<String>,
+        heldout_out: Option<PyPath>,
+        sample_out: Option<PyPath>,
     ) -> PyResult<Py<PyDict>> {
         let _operation = self.operation.try_lock().map_err(|_| {
             PyRuntimeError::new_err("训练正在进行，不能同时启动另一轮训练或 reset()")
         })?;
+        let heldout_out = heldout_out.map(|p| p.0);
+        let sample_out = sample_out.map(|p| p.0);
         // R08（2026-11-20 评审）：timeout 的**所有**失败形态必须在这里（还没有
         // 取走训练态、没有 spawn worker 之前）变成普通参数错误。
         // 原实现只校验"有限且 > 0"，`timeout=1e300` 能通过，随后在 worker 启动
@@ -1393,18 +1531,35 @@ impl PyBBPETrainer {
                 "heldout_rate 必须落在 [0, 1)",
             ));
         }
-        if heldout_rate > 0.0 {
-            if sample_rate.is_none() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "heldout_rate > 0 时必须同时指定 sample_rate",
-                ));
-            }
-            if heldout_out.is_none() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "heldout_rate > 0 时必须提供 heldout_out（否则命中行会被静默丢弃）",
-                ));
-            }
+        if heldout_rate > 0.0 && heldout_out.is_none() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "heldout_rate > 0 时必须提供 heldout_out（否则命中行会被静默丢弃）",
+            ));
         }
+        if heldout_rate == 0.0 && heldout_out.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "heldout_out 只有在 heldout_rate > 0 时才有效",
+            ));
+        }
+        if max_bytes == Some(0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "max_bytes 必须大于 0；若不启用采样请省略 max_bytes",
+            ));
+        }
+        if sample_rate.is_none()
+            && heldout_rate == 0.0
+            && (max_bytes.is_some() || sample_out.is_some())
+        {
+            return Err(PyValueError::new_err(
+                "max_bytes/sample_out 只在采样时有效；请传 sample_rate=1.0 或正 heldout_rate",
+            ));
+        }
+        // held-out 语料划分本身启用采样；未显式给训练率时，约定剩余行全部训练。
+        let sample_rate = if sample_rate.is_none() && heldout_rate > 0.0 {
+            Some(1.0)
+        } else {
+            sample_rate
+        };
         if !is_main_thread(py) {
             warn_python(
                 "BBPETrainer.train() 在非主线程调用：Ctrl+C 不会自动中断训练。\
@@ -1421,26 +1576,29 @@ impl PyBBPETrainer {
             PyReaderInput::Jsonl(r) => r.inner.clone(),
         };
 
-        // 路径别名防护：采样/held-out 输出绝不能覆盖原始语料（CLI 同款）。
         let src_path = reader_owned.filepath();
-        for (flag, p) in [("sample_out", &sample_out), ("heldout_out", &heldout_out)] {
-            if let Some(p) = p {
-                if same_path(src_path, p) {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "{flag} 不能指向原始输入语料"
-                    )));
-                }
-            }
-        }
-        if let (Some(a), Some(b)) = (&sample_out, &heldout_out) {
-            if same_path(a, b) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "sample_out 与 heldout_out 不能是同一个文件",
+        let outputs: Vec<_> = [
+            ("sample_out", sample_out.as_deref()),
+            ("heldout_out", heldout_out.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(flag, path)| path.map(|path| (flag, path)))
+        .collect();
+        preflight_sample_outputs(src_path, &outputs)?;
+
+        let mut trainer = {
+            let mut guard = self.lock_inner();
+            let current = guard.as_ref().ok_or_else(Self::no_state_error)?;
+            // 构造与 set_pre_tokenizer 已验证配置和正则。训练完成态也是
+            // 启动 worker 之前能确定的错误，不能先提交采样文件再拒绝。
+            if current.is_trained() {
+                return Err(PyRuntimeError::new_err(
+                    "该 trainer 已训练完成，请先调用 reset() 或新建 trainer 再训练",
                 ));
             }
-        }
-
-        let mut trainer = self.lock_inner().take().ok_or_else(Self::no_state_error)?;
+            corpus_file_size(&reader_owned)?;
+            guard.take().expect("训练状态已验证")
+        };
 
         // 输入契约必须覆盖 Python 入口（规范 §2.4 / §6.6）。主线程保留一份
         // Arc，取消时无需 join worker 就能读到语料统计。
@@ -1452,6 +1610,7 @@ impl PyBBPETrainer {
             .map(|t| t.inner.clone())
             .unwrap_or_else(|| Arc::new(CancelToken::new()));
         let worker_token = token.clone();
+        let input_path = src_path.to_owned();
         // 取消时主线程不 join worker；若进程恰好立即退出，worker 可能来不及
         // drop 守卫。共享临时路径让主线程兜底删除（remove_file 幂等）。
         let temp_sample_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
@@ -1464,11 +1623,15 @@ impl PyBBPETrainer {
             let mut sampling_meta: Option<SamplingMeta> = None;
             let mut active_reader = reader_owned.clone();
             let mut precheck_skipped = false;
+            let mut published_train_path = None;
             let mut pending_outputs: Vec<(TempFileGuard, PathBuf)> = Vec::new();
+            let mut committed_outputs = Vec::new();
 
-            let prep: Result<(), BbpeError> = (|| {
+            let prep: Result<(), PyTrainError> = (|| {
                 if let Some(rate) = sample_rate {
-                    let src = reader_owned.filepath().to_string();
+                    let src = reader_owned.filepath();
+                    let file = File::open(src).map_err(|e| corpus_file_error(src, e))?;
+                    let mut input = BufReader::with_capacity(1 << 20, file);
 
                     // 落盘策略：**先写同目录 .part 暂存文件，采样完整成功后才
                     // rename 提交**。取消 / IO 错误 / 预检失败都不会把用户已有的
@@ -1477,10 +1640,7 @@ impl PyBBPETrainer {
                     let destination = train_target
                         .clone()
                         .unwrap_or_else(|| temp_path("bbpe_py_sample", ".jsonl"));
-                    let (train_file, train_staging) =
-                        crate::tokenizer::create_staging_file(destination.to_str().ok_or_else(
-                            || BbpeError::InvalidModelFormat("采样路径不是 UTF-8".into()),
-                        )?)?;
+                    let (train_file, train_staging) = create_sample_staging(&destination)?;
                     let mut train_guard = Some(TempFileGuard::new(train_staging.clone()));
                     if train_target.is_none() {
                         *temp_sample_path_worker
@@ -1494,21 +1654,16 @@ impl PyBBPETrainer {
                         None
                     };
                     let held_file = held_target
-                        .as_ref()
-                        .map(|t| {
-                            crate::tokenizer::create_staging_file(t.to_str().ok_or_else(|| {
-                                BbpeError::InvalidModelFormat("采样路径不是 UTF-8".into())
-                            })?)
-                        })
+                        .as_deref()
+                        .map(create_sample_staging)
                         .transpose()?;
                     let mut held_guard = held_file
                         .as_ref()
                         .map(|(_, p)| TempFileGuard::new(p.clone()));
 
-                    let mut input = BufReader::with_capacity(1 << 20, File::open(&src)?);
                     let mut out = BufWriter::with_capacity(1 << 20, train_file);
                     let mut held_w = held_file.map(|(f, _)| BufWriter::with_capacity(1 << 20, f));
-                    let s = sample_lines_cancel(
+                    let s = sample_lines_with_context(
                         &mut input,
                         &mut out,
                         held_w.as_mut(),
@@ -1521,25 +1676,33 @@ impl PyBBPETrainer {
                         },
                         Some(worker_token.as_ref()),
                     )
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::Interrupted {
-                            // 采样阶段取消：与训练取消统一走 Cancelled 分支
-                            BbpeError::Cancelled {
+                    .map_err(|(operation, error)| {
+                        if operation == SampleOperation::Cancel {
+                            PyTrainError::Core(BbpeError::Cancelled {
                                 merges_done: 0,
                                 reason: worker_token.reason(),
-                            }
+                                stage: "sample",
+                            })
                         } else {
-                            BbpeError::IoError(e)
+                            sample_io_error(
+                                operation,
+                                error,
+                                src,
+                                &destination,
+                                held_target.as_deref(),
+                            )
+                            .into()
                         }
                     })?;
-                    // flush 只进内核缓冲区；sync_all 才把数据交给存储层，
-                    // 与 CLI 路径同一提交语义（D02：rename 前必须已落盘）。
-                    out.flush()?;
-                    out.get_ref().sync_all()?;
+                    // 采样核心已 flush；提交前还需同步暂存文件。
+                    out.get_ref()
+                        .sync_all()
+                        .map_err(|e| sample_output_error("同步暂存文件", &destination, e))?;
                     drop(out);
-                    if let Some(w) = held_w.as_mut() {
-                        w.flush()?;
-                        w.get_ref().sync_all()?;
+                    if let Some((w, path)) = held_w.as_ref().zip(held_target.as_deref()) {
+                        w.get_ref()
+                            .sync_all()
+                            .map_err(|e| sample_output_error("同步暂存文件", path, e))?;
                     }
                     drop(held_w);
 
@@ -1556,29 +1719,10 @@ impl PyBBPETrainer {
                         pending_outputs.push((held_guard.take().unwrap(), target));
                     }
 
-                    // D02：采样**完整成功后**立即提交（逐文件原子替换），与 CLI 同一契约。
-                    //   ① 采样阶段取消/失败：目标文件不变（暂存文件由守卫清理）；
-                    //   ② 训练阶段失败/取消：已提交的完整样本保留（它们是采样产物，
-                    //      不应因后续训练失败而丢失）。
-                    // 多文件之间不是联合事务，部分提交状态写进错误信息。
-                    for (idx, (guard, target)) in pending_outputs.iter().enumerate() {
-                        let staging = guard.path().expect("待提交输出的暂存守卫必须持有路径");
-                        if let Err(e) = std::fs::rename(staging, target) {
-                            return Err(BbpeError::IoError(std::io::Error::other(format!(
-                                "采样输出提交失败（{}: {}）；已提交 {}/{} 个文件，\
-                                 其余暂存文件将清理。部分提交的新旧采样文件不要混用：\
-                                 请重新运行采样并成对重跑训练",
-                                target.display(),
-                                e,
-                                idx,
-                                pending_outputs.len()
-                            ))));
-                        }
-                    }
-                    pending_outputs.clear();
-
-                    active_reader = reader_owned
-                        .with_filepath(train_reader_path.to_string_lossy().into_owned());
+                    // OOM 预检按暂存样本测量；通过后才提交用户输出。
+                    active_reader =
+                        reader_owned.with_filepath(train_staging.to_string_lossy().into_owned());
+                    published_train_path = Some(train_reader_path);
                     sampling_meta = Some(SamplingMeta {
                         rate,
                         seed: sample_seed,
@@ -1606,27 +1750,57 @@ impl PyBBPETrainer {
                         let suggest = ((a as f64 * 0.8 / PEAK_MEM_FACTOR)
                             / reader_owned.file_size().max(1) as f64)
                             .clamp(0.01, 1.0);
-                        return Err(BbpeError::MemoryBudgetExceeded(format!(
-                            "语料装不进内存：训练语料 {} × {PEAK_MEM_FACTOR} ≈ {}，可用内存约 {}。\n\
+                        return Err(PyTrainError::Core(BbpeError::MemoryBudgetExceeded(
+                            format!(
+                                "语料装不进内存：训练语料 {} × {PEAK_MEM_FACTOR} ≈ {}，可用内存约 {}。\n\
                              原始输入文件**未做任何改动**；建议传 sample_rate={:.3} 重新训练，\
                              或显式 oom_precheck=False 自行承担 OOM 风险。",
-                            human_bytes(bytes),
-                            human_bytes((bytes as f64 * PEAK_MEM_FACTOR) as u64),
-                            human_bytes(a),
-                            suggest,
+                                human_bytes(bytes),
+                                human_bytes((bytes as f64 * PEAK_MEM_FACTOR) as u64),
+                                human_bytes(a),
+                                suggest,
+                            ),
                         )));
                     }
                 }
+                // 预检通过后才发布显式输出；预检或训练启动前的任何错误均不会
+                // 截断用户旧文件。采样成功但训练之后失败时，已提交产物保留。
+                for (idx, (guard, target)) in pending_outputs.iter().enumerate() {
+                    let staging = guard.path().expect("待提交输出的暂存守卫必须持有路径");
+                    if let Err(e) = std::fs::rename(staging, target) {
+                        return Err(sample_output_error(
+                            "提交采样输出",
+                            target,
+                            format_args!(
+                                "{e}；已提交 {idx}/{} 个文件，部分提交状态请成对重跑",
+                                pending_outputs.len()
+                            ),
+                        )
+                        .into());
+                    }
+                    committed_outputs.push(target.clone());
+                }
+                if let Some(path) = published_train_path.take() {
+                    active_reader = reader_owned.with_filepath(path.to_string_lossy().into_owned());
+                }
+                pending_outputs.clear();
                 Ok(())
             })();
 
             let result = match prep {
                 Err(e) => Err(e),
-                Ok(()) => trainer.train_with_cancel(
-                    &active_reader,
-                    Some(stats.clone()),
-                    Some(worker_token.as_ref()),
-                ),
+                Ok(()) => trainer
+                    .train_with_cancel(
+                        &active_reader,
+                        Some(stats.clone()),
+                        Some(worker_token.as_ref()),
+                    )
+                    .map_err(|e| match e {
+                        BbpeError::IoError(_) => {
+                            PyTrainError::Binding(corpus_file_error(active_reader.filepath(), e))
+                        }
+                        _ => PyTrainError::Core(e),
+                    }),
             };
             // 守卫是 worker 局部变量：worker 结束（含取消路径）即清理临时
             // 样本，不需要主线程 join，也不依赖 wait_cleanup()。
@@ -1637,6 +1811,7 @@ impl PyBBPETrainer {
                 stats,
                 sampling_meta,
                 precheck_skipped,
+                committed_outputs,
                 Instant::now(),
             )
         });
@@ -1689,9 +1864,10 @@ impl PyBBPETrainer {
             ));
         }
 
-        let (result, trained, stats_back, sampling_meta, precheck_skipped, finished) = handle
-            .join()
-            .map_err(|_| PyRuntimeError::new_err("训练线程发生 panic，训练已中止"))?;
+        let (result, trained, stats_back, sampling_meta, precheck_skipped, committed, finished) =
+            handle
+                .join()
+                .map_err(|_| PyRuntimeError::new_err("训练线程发生 panic，训练已中止"))?;
 
         if deadline.is_some_and(|d| finished >= d) {
             token.cancel(CancelReason::Timeout);
@@ -1743,7 +1919,7 @@ impl PyBBPETrainer {
                 build_stats_dict(py, &stats_back)
             }
             Err(e) => {
-                if matches!(e, BbpeError::Cancelled { .. }) {
+                if matches!(e, PyTrainError::Core(BbpeError::Cancelled { .. })) {
                     // 取消即丢弃：状态槽保持 None，物理上无半截模型可保存。
                     py.detach(move || drop(trained));
                     return Err(build_cancel_error(
@@ -1756,18 +1932,33 @@ impl PyBBPETrainer {
                 }
                 // 普通错误沿用 P0 行为：状态仍在，A1 守卫会挡二次训练。
                 *self.lock_inner() = Some(trained);
-                Err(PyRuntimeError::new_err(e.to_string()))
+                if !committed.is_empty() {
+                    let detail = match &e {
+                        PyTrainError::Core(error) => error.to_string(),
+                        PyTrainError::Binding(error) => error.value(py).to_string(),
+                    };
+                    return Err(PyRuntimeError::new_err(format!(
+                        "{detail}；已提交的采样输出仍保留：{committed:?}"
+                    )));
+                }
+                match e {
+                    PyTrainError::Binding(error) => Err(error),
+                    PyTrainError::Core(BbpeError::IoError(error)) => {
+                        Err(corpus_file_error(&input_path, error))
+                    }
+                    PyTrainError::Core(error) => Err(PyRuntimeError::new_err(error.to_string())),
+                }
             }
         }
     }
 
     #[pyo3(signature = (filepath, no_meta=false))]
-    pub fn save(&self, filepath: &str, no_meta: bool) -> PyResult<()> {
+    fn save(&self, filepath: PyPath, no_meta: bool) -> PyResult<()> {
         let guard = self.lock_inner();
         let trainer = guard.as_ref().ok_or_else(Self::no_state_error)?;
         trainer
-            .save_with_options(filepath, SaveOptions { no_meta })
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .save_with_options(&filepath.0, SaveOptions { no_meta })
+            .map_err(|e| model_save_error(&filepath.0, e))
     }
 
     /// 替换实际使用的预分词器（R4-23：同步 state / trainer_config /
@@ -1833,6 +2024,13 @@ pub struct PyBBPETokenizer {
     inner: Arc<BBPETokenizer>,
 }
 
+/// `None` 是自动选池，不与显式串行混用。
+#[derive(Clone, Copy)]
+enum IdSchedule {
+    Serial,
+    Parallel(Option<usize>),
+}
+
 impl PyBBPETokenizer {
     /// 实例地址先哈希，避免对齐低位令全部模型落到同一亲和槽。
     #[inline]
@@ -1843,7 +2041,7 @@ impl PyBBPETokenizer {
         hasher.finish() as usize
     }
 
-    /// 缓冲区编码的唯一实现：与列表接口共用调度、取消与长任务判定。
+    /// 普通 ID 编码的唯一实现：list / buffer / DLPack 共用调度、取消与长任务判定。
     ///
     /// worker 只产出 `Vec<i32>`；只有在任务成功收拢后，才由持有解释器访问权的
     /// 线程把所有权交给 [`TokenBuffer`]。取消或失败不会返回部分 buffer。
@@ -1851,7 +2049,7 @@ impl PyBBPETokenizer {
         &self,
         py: Python<'_>,
         text: &str,
-        num_threads: Option<usize>,
+        schedule: IdSchedule,
     ) -> PyResult<Vec<i32>> {
         let owned_text = text.to_string();
         let inner = self.inner.clone();
@@ -1860,27 +2058,20 @@ impl PyBBPETokenizer {
             text.len() >= INFERENCE_INTERRUPT_BYTES,
             self.affinity(),
             move |cancel| {
-                match num_threads {
-                    Some(n) if n > 1 => inner.encode_ordinary_parallel_checked_cancel(
-                        &owned_text,
-                        Some(n),
-                        Some(cancel),
-                    ),
-                    _ => inner.encode_ordinary_checked_cancel(&owned_text, Some(cancel)),
+                match schedule {
+                    IdSchedule::Serial => {
+                        inner.encode_ordinary_checked_cancel(&owned_text, Some(cancel))
+                    }
+                    IdSchedule::Parallel(num_threads) => inner
+                        .encode_ordinary_parallel_checked_cancel(
+                            &owned_text,
+                            num_threads,
+                            Some(cancel),
+                        ),
                 }
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))
             },
         )
-    }
-
-    fn encode_buffer_impl(
-        &self,
-        py: Python<'_>,
-        text: &str,
-        num_threads: Option<usize>,
-    ) -> PyResult<TokenBuffer> {
-        let ids = self.encode_ids_impl(py, text, num_threads)?;
-        Ok(TokenBuffer::from_vec(ids))
     }
 }
 
@@ -1888,20 +2079,25 @@ impl PyBBPETokenizer {
 impl PyBBPETokenizer {
     #[new]
     #[pyo3(signature = (filepath, allow_legacy=false, validate=true))]
-    pub fn new(filepath: &str, allow_legacy: bool, validate: bool) -> PyResult<Self> {
+    fn new(filepath: PyPath, allow_legacy: bool, validate: bool) -> PyResult<Self> {
+        let filepath = filepath.0;
         // 迁移三件套之 Python 侧（规范 §7.5）：allow_legacy=true 时可加载 v0 旧模型
         // （缺 pre_tokenizer_pattern 时回退 DEFAULT_PATTERN 并打印警告）
         //
-        // `validate` 对齐 Rust `LoadOptions`：默认 true（V1–V7 校验），仅诊断
+        // `validate` 对齐 Rust `LoadOptions`：默认 true（V1–V5 校验），仅诊断
         // 破损模型时才需要关掉 —— 关掉后 `cut`/`save` 仍会拒绝自相矛盾的 state。
-        let inner = crate::tokenizer::BBPETokenizer::load_with_options(
-            filepath,
+        let inner = BBPETokenizer::load_with_options(
+            &filepath,
             LoadOptions {
                 allow_legacy,
                 validate,
             },
         )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        .map_err(|e| {
+            ModelLoadError::new_err(format!(
+                "加载模型 {filepath:?} 失败：{e}。请检查文件路径、读权限和模型格式。"
+            ))
+        })?;
 
         // m8：回退警告必须 Python 侧可见。Rust 侧只发 `tracing::warn`，而 Python
         // 默认没有安装 tracing subscriber（除非显式调用 init_rust_logger），
@@ -1926,6 +2122,10 @@ impl PyBBPETokenizer {
     // 此前签名不返回 Result，自定义 pattern 未覆盖全部文本时调用方会收到
     // 部分 token（`decode(encode(text)) != text`），只有 stderr 告警 ——
     // 与"错误映射为 Python 异常"的声明不符。
+    /// 严格编码，返回 Encoding；默认不解析 special token。
+    ///
+    /// `Encoding.offsets` 是原文 UTF-8 半开字节区间。`tokens` 仅供展示，
+    /// 字节 token 可能显示为替换字符；用 `decode(encoding.ids)` 还原原文。
     #[pyo3(signature = (text, allowed_special=None))]
     pub fn encode(
         &self,
@@ -1960,18 +2160,7 @@ impl PyBBPETokenizer {
     /// 不完整结果”语义仅限显式选用它的 Rust 调用方。
     #[pyo3(signature = (text))]
     pub fn encode_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<Vec<i32>> {
-        let owned_text = text.to_string();
-        let inner = self.inner.clone();
-        run_inference_interruptible(
-            py,
-            text.len() >= INFERENCE_INTERRUPT_BYTES,
-            self.affinity(),
-            move |cancel| {
-                inner
-                    .encode_ordinary_checked_cancel(&owned_text, Some(cancel))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-            },
-        )
+        self.encode_ids_impl(py, text, IdSchedule::Serial)
     }
 
     /// P3 新增：多线程全功能并行编码 (专门用于超长文本)
@@ -2007,9 +2196,11 @@ impl PyBBPETokenizer {
         Ok(rust_encoding.into())
     }
 
-    /// P3 新增：多线程极速裸 ID 编码 (专门用于超长文本)
+    /// 严格的裸 ID 并行编码；list、buffer、DLPack 使用同一调度。
     ///
-    /// R4-4 收口：与 `encode_parallel` 同口径走严格路径（预分词失败抛异常）。
+    /// 长文本使用进程级有界线程池，最多缓存 3 种容量。`None` 或 `0`
+    /// 自动选择（可复用当前池），正数是显式线程数（含 1），超预算抛 RuntimeError。
+    /// 短文本可能走串行。预分词失败不返回部分结果。
     #[pyo3(signature = (text, num_threads=None))]
     pub fn encode_ordinary_parallel(
         &self,
@@ -2017,18 +2208,7 @@ impl PyBBPETokenizer {
         text: &str,
         num_threads: Option<usize>,
     ) -> PyResult<Vec<i32>> {
-        let owned_text = text.to_string();
-        let inner = self.inner.clone();
-        run_inference_interruptible(
-            py,
-            text.len() >= INFERENCE_INTERRUPT_BYTES,
-            self.affinity(),
-            move |cancel| {
-                inner
-                    .encode_ordinary_parallel_checked_cancel(&owned_text, num_threads, Some(cancel))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-            },
-        )
+        self.encode_ids_impl(py, text, IdSchedule::Parallel(num_threads))
     }
 
     /// 归因专用：与 `encode_ordinary[_parallel]` 走完全相同的调度与取消路径，
@@ -2071,7 +2251,8 @@ impl PyBBPETokenizer {
     /// 索引只支持整数（含负索引），不支持切片；需要 Python 列表时调用 `to_list()`。
     #[pyo3(signature = (text))]
     pub fn encode_ordinary_buffer(&self, py: Python<'_>, text: &str) -> PyResult<TokenBuffer> {
-        self.encode_buffer_impl(py, text, None)
+        self.encode_ids_impl(py, text, IdSchedule::Serial)
+            .map(TokenBuffer::from_vec)
     }
 
     /// [`Self::encode_ordinary_parallel`] 的缓冲区版本。
@@ -2082,7 +2263,8 @@ impl PyBBPETokenizer {
         text: &str,
         num_threads: Option<usize>,
     ) -> PyResult<TokenBuffer> {
-        self.encode_buffer_impl(py, text, num_threads)
+        self.encode_ids_impl(py, text, IdSchedule::Parallel(num_threads))
+            .map(TokenBuffer::from_vec)
     }
 
     /// 原生 DLPack：把编码结果的所有权直接交给消费者，不经过 NumPy。
@@ -2090,7 +2272,7 @@ impl PyBBPETokenizer {
     /// 返回单次消费的 DLPack 协议对象；接管后 Tensor 可写且无 producer 别名。
     #[pyo3(signature = (text))]
     pub fn encode_ordinary_dlpack(&self, py: Python<'_>, text: &str) -> PyResult<DLPackTokens> {
-        let ids = self.encode_ids_impl(py, text, None)?;
+        let ids = self.encode_ids_impl(py, text, IdSchedule::Serial)?;
         DLPackTokens::new(py, ids)
     }
 
@@ -2102,7 +2284,7 @@ impl PyBBPETokenizer {
         text: &str,
         num_threads: Option<usize>,
     ) -> PyResult<DLPackTokens> {
-        let ids = self.encode_ordinary_parallel(py, text, num_threads)?;
+        let ids = self.encode_ids_impl(py, text, IdSchedule::Parallel(num_threads))?;
         DLPackTokens::new(py, ids)
     }
 
@@ -2198,8 +2380,8 @@ impl PyBBPETokenizer {
     /// 批量极速编码：返回与 `texts` 等长的 id 数组列表（Rayon 并行）。
     ///
     /// 与逐条 `encode_ordinary` 相比少了每条的 Python↔Rust 往返；语义同
-    /// `encode_ordinary`（**严格**：任一条预分词失败即整体抛 `RuntimeError`，
-    /// 而不是返回部分结果）。
+    /// `encode_ordinary`（严格：任一条失败即抛 `RuntimeError`，不返回部分结果）。
+    /// 预分词错误标明首个失败样本的零基下标及样本内 UTF-8 字节位置。
     pub fn encode_ordinary_batch(
         &self,
         py: Python<'_>,
@@ -2213,23 +2395,34 @@ impl PyBBPETokenizer {
             self.affinity(),
             move |cancel| {
                 use rayon::prelude::*;
-                crate::pool_cache::with_default_pool(|| {
+                if texts.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let results: Vec<_> = crate::pool_cache::with_default_pool(|| {
                     texts
                         .par_iter()
                         .map(|t| inner.encode_ordinary_checked_cancel(t, Some(cancel)))
-                        .collect::<Result<Vec<_>, _>>()
+                        .collect()
                 })
-                .map_err(PyRuntimeError::new_err)?
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(PyRuntimeError::new_err)?;
+                // Rayon 的 Result 收拢不保证按下标选错；用有序 Vec 收拢，
+                // 再在调用方看到任何结果之前定位第一个失败样本。
+                results
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, result)| {
+                        result.map_err(|e| PyRuntimeError::new_err(format!("texts[{index}]: {e}")))
+                    })
+                    .collect()
             },
         )
     }
 
     /// 返回按 merges 数 `k` 截断的**新**分词器（等价于 CLI `bbpe cut`，零重训）。
     ///
-    /// 口径提醒：`k` 是 **merges 条数**，总词表 = `256 + k + len(special_tokens)`。
-    /// CLI 的 `--vocab` 是总词表口径（`k = vocab - 256`），两者换算见
-    /// `cli::util::vocab_to_k`。`k` 超过源模型规模时自动钳制。
+    /// `k` 是 merges 条数，超过当前规模会自动钳制。CLI 的旧选项 `--vocab`
+    /// 按普通项（256 + k）计算。特殊 token 保留原 ID；实际项数见 `vocab_size`，
+    /// 可按原始 ID 索引所需行数见 `id_span`。
     pub fn cut_to_merges(&self, k: usize) -> PyResult<Self> {
         let inner = self
             .inner
@@ -2268,10 +2461,53 @@ impl PyBBPETokenizer {
 
     // ---------- 模型读取面（此前 Python 完全不可见） ----------
 
-    /// 词表项数（`256` 基础字节 + merges + special_tokens）。
+    /// 实际词表项数；有稀疏 ID 时，embedding 行数请用 `id_span`。
     #[getter]
     fn vocab_size(&self) -> usize {
-        self.inner.state().vocab.len()
+        self.inner.vocab_size()
+    }
+
+    /// 普通词表项数，不计特殊 token。
+    #[getter]
+    fn ordinary_vocab_size(&self) -> usize {
+        self.inner.ordinary_vocab_size()
+    }
+
+    #[getter]
+    fn special_token_count(&self) -> usize {
+        self.inner.special_token_count()
+    }
+
+    #[getter]
+    fn actual_merges(&self) -> usize {
+        self.inner.actual_merges()
+    }
+
+    /// 原始训练目标，缺少训练元数据时为 None。
+    #[getter]
+    fn target_vocab_size(&self) -> Option<usize> {
+        self.inner.target_vocab_size()
+    }
+
+    /// 原始 ID 可直接索引所需的最少行数（最大 ID + 1）。
+    #[getter]
+    fn id_span(&self) -> usize {
+        self.inner.id_span()
+    }
+
+    /// I4 诊断：裸 ID 路径 chunk memo 的累计统计（读取后清零）。
+    /// 仅进程设置 `BBPE_DIAG=1` 时才有非零值；诊断接口，不属于稳定 API。
+    #[getter]
+    fn memo_stats(&self) -> (u64, u64, u64, u64, u64, i64) {
+        let m = crate::tokenizer::take_memo_stats();
+        (
+            m.hits,
+            m.misses,
+            m.inserts,
+            m.drops_full,
+            m.owner_resets,
+            m.approx_bytes,
+        )
     }
 
     /// 本模型文件里**实际生效**的预分词正则（不是训练配置的推测值）。
@@ -2306,10 +2542,10 @@ impl PyBBPETokenizer {
     }
 
     #[pyo3(signature = (filepath, no_meta=false))]
-    pub fn save(&self, filepath: &str, no_meta: bool) -> PyResult<()> {
+    fn save(&self, filepath: PyPath, no_meta: bool) -> PyResult<()> {
         self.inner
-            .save_with_options(filepath, SaveOptions { no_meta })
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            .save_with_options(&filepath.0, SaveOptions { no_meta })
+            .map_err(|e| model_save_error(&filepath.0, e))
     }
 
     /// 与另一个**已加载**模型对照合并序列（等价 CLI `bbpe compare`，但不读盘）。
@@ -2461,8 +2697,8 @@ fn report_to_py(py: Python<'_>, report: &CompareReport) -> PyResult<Py<PyDict>> 
 )]
 fn py_compare_models(
     py: Python<'_>,
-    path_a: &str,
-    path_b: &str,
+    path_a: PyPath,
+    path_b: PyPath,
     at: Option<Vec<usize>>,
     allow_legacy: bool,
 ) -> PyResult<Py<PyDict>> {
@@ -2471,8 +2707,10 @@ fn py_compare_models(
         allow_legacy,
         validate: true,
     };
-    let a = path_a.to_string();
-    let b = path_b.to_string();
+    let path_a = path_a.0;
+    let path_b = path_b.0;
+    let a = path_a.clone();
+    let b = path_b.clone();
     let report = py
         .detach(move || -> Result<CompareReport, BbpeError> {
             let sa = BpeState::load_with_options(&a, opts.clone())?;
@@ -2495,9 +2733,8 @@ fn py_compare_models(
 /// 输出先写同目录独占暂存，完整写入并同步后逐文件原子替换。准备/采样失败不改
 /// 已有输出；多输出不是联合事务，提交中途失败会报告已提交路径并清理其余暂存。
 ///
-/// 前置校验与 CLI **逐条一致**（R4-22 输入/输出别名防护、区间检查、
-/// `heldout_rate > 0` 必须同时给 `heldout_out`），因为这些条件一旦漏检，
-/// 后果是"边读边写同一个文件"或"命中行被静默丢弃"，事后无法补救。
+/// 前置校验与 CLI 一致：检查输入/输出别名和采样率区间，正的
+/// `heldout_rate` 与 `heldout_out` 必须成对。无效组合不会修改已有输出。
 #[pyfunction]
 #[pyo3(
     name = "sample_lines",
@@ -2509,15 +2746,21 @@ fn py_compare_models(
 #[allow(clippy::too_many_arguments)]
 fn py_sample_lines(
     py: Python<'_>,
-    input_path: &str,
-    train_out: &str,
+    input_path: PyPath,
+    train_out: PyPath,
     rate: f64,
     seed: u64,
     max_bytes: Option<u64>,
     heldout_rate: f64,
     heldout_seed: u64,
-    heldout_out: Option<&str>,
+    heldout_out: Option<PyPath>,
 ) -> PyResult<Py<PyDict>> {
+    let owned_input = input_path.0;
+    let owned_train = train_out.0;
+    let owned_held = heldout_out.map(|p| p.0);
+    let input_path = owned_input.as_str();
+    let train_out = owned_train.as_str();
+    let heldout_out = owned_held.as_deref();
     if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
         return Err(PyValueError::new_err("rate 必须在 [0, 1]"));
     }
@@ -2529,85 +2772,76 @@ fn py_sample_lines(
             "heldout_rate > 0 时必须提供 heldout_out（否则命中行会被静默丢弃）",
         ));
     }
-    if same_path(input_path, train_out) {
+    if heldout_rate == 0.0 && heldout_out.is_some() {
         return Err(PyValueError::new_err(
-            "input_path 与 train_out 指向同一个文件：采样输出会覆盖原始语料",
+            "heldout_out 只有在 heldout_rate > 0 时才有效",
         ));
     }
-    if let Some(h) = heldout_out {
-        if same_path(input_path, h) {
-            return Err(PyValueError::new_err(
-                "input_path 与 heldout_out 指向同一个文件：held-out 输出会覆盖原始语料",
-            ));
-        }
-        if same_path(h, train_out) {
-            return Err(PyValueError::new_err(
-                "heldout_out 与 train_out 指向同一个文件：两者内容不同，共路径会互相覆盖",
-            ));
-        }
-    }
+    let mut outputs = vec![("train_out", train_out)];
+    outputs.extend(heldout_out.map(|path| ("heldout_out", path)));
+    preflight_sample_outputs(input_path, &outputs)?;
 
     // 采样是纯 IO + CPU，全程放开 GIL（大语料下 Python 线程不该被卡住）。
-    let owned_input = input_path.to_string();
-    let owned_train = train_out.to_string();
-    let owned_held = heldout_out.map(|s| s.to_string());
-    let stats = py
-        .detach(move || -> Result<_, BbpeError> {
-            ensure_parent(&owned_train)?;
-            let fin = File::open(&owned_input)?;
-            let mut reader = BufReader::with_capacity(1 << 20, fin);
-            let (train_file, train_stage) = crate::tokenizer::create_staging_file(&owned_train)?;
-            let mut staged = vec![(PathBuf::from(&owned_train), train_stage.clone())];
-            let mut guards = vec![TempFileGuard::new(train_stage)];
-            let mut train_w = BufWriter::with_capacity(1 << 20, train_file);
-            let mut held_w = match owned_held.as_deref() {
-                Some(p) => {
-                    ensure_parent(p)?;
-                    let (file, staging) = crate::tokenizer::create_staging_file(p)?;
-                    guards.push(TempFileGuard::new(staging.clone()));
-                    staged.push((PathBuf::from(p), staging));
-                    Some(BufWriter::with_capacity(1 << 20, file))
-                }
-                None => None,
-            };
-            let s = sample_lines(
-                &mut reader,
-                &mut train_w,
-                held_w.as_mut(),
-                SampleParams {
-                    rate,
-                    seed,
-                    heldout_rate,
-                    heldout_seed,
-                    max_bytes: max_bytes.unwrap_or(u64::MAX),
-                },
-            )?;
-            train_w.flush()?;
-            train_w.get_ref().sync_all()?;
-            if let Some(w) = held_w.as_mut() {
-                w.flush()?;
-                w.get_ref().sync_all()?;
+    let stats = py.detach(move || -> PyResult<_> {
+        let fin = File::open(&owned_input).map_err(|e| corpus_file_error(&owned_input, e))?;
+        let mut reader = BufReader::with_capacity(1 << 20, fin);
+        let train = std::path::Path::new(&owned_train);
+        ensure_parent(&owned_train).map_err(|e| sample_output_error("创建输出父目录", train, e))?;
+        let (train_file, train_stage) = create_sample_staging(train)?;
+        let mut staged = vec![(train, train_stage.clone())];
+        let mut guards = vec![TempFileGuard::new(train_stage)];
+        let mut train_w = BufWriter::with_capacity(1 << 20, train_file);
+        let held = owned_held.as_deref().map(std::path::Path::new);
+        let mut held_w = match owned_held.as_deref().zip(held) {
+            Some((p, path)) => {
+                ensure_parent(p).map_err(|e| sample_output_error("创建输出父目录", path, e))?;
+                let (file, staging) = create_sample_staging(path)?;
+                guards.push(TempFileGuard::new(staging.clone()));
+                staged.push((path, staging));
+                Some(BufWriter::with_capacity(1 << 20, file))
             }
-            drop(train_w);
-            drop(held_w);
-            for (idx, (target, staging)) in staged.iter().enumerate() {
-                if let Err(error) = std::fs::rename(staging, target) {
-                    let committed: Vec<_> = staged[..idx]
-                        .iter()
-                        .map(|(path, _)| path.display().to_string())
-                        .collect();
-                    return Err(BbpeError::IoError(std::io::Error::other(format!(
-                        "提交采样输出失败（{}: {}）；已提交文件 {:?}；其余暂存文件将清理。\
-                         多输出不是联合事务，请重新运行采样，不要混用新旧文件",
-                        target.display(),
-                        error,
-                        committed
-                    ))));
-                }
+            None => None,
+        };
+        let s = sample_lines_with_context(
+            &mut reader,
+            &mut train_w,
+            held_w.as_mut(),
+            SampleParams {
+                rate,
+                seed,
+                heldout_rate,
+                heldout_seed,
+                max_bytes: max_bytes.unwrap_or(u64::MAX),
+            },
+            None,
+        )
+        .map_err(|(op, e)| sample_io_error(op, e, &owned_input, train, held))?;
+        train_w
+            .get_ref()
+            .sync_all()
+            .map_err(|e| sample_output_error("同步暂存文件", train, e))?;
+        if let Some((w, path)) = held_w.as_ref().zip(held) {
+            w.get_ref()
+                .sync_all()
+                .map_err(|e| sample_output_error("同步暂存文件", path, e))?;
+        }
+        drop(train_w);
+        drop(held_w);
+        for (idx, (target, staging)) in staged.iter().enumerate() {
+            if let Err(error) = std::fs::rename(staging, target) {
+                let committed: Vec<_> = staged[..idx]
+                    .iter()
+                    .map(|(path, _)| path.display().to_string())
+                    .collect();
+                return Err(sample_output_error(
+                    "提交采样输出",
+                    target,
+                    format_args!("{error}；已提交文件 {committed:?}；其余暂存文件将清理"),
+                ));
             }
-            Ok(s)
-        })
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        }
+        Ok(s)
+    })?;
 
     let d = PyDict::new(py);
     d.set_item("total_lines", stats.total_lines)?;
@@ -2644,6 +2878,10 @@ fn bbpe_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRuntimeConfig>()?;
     m.add_class::<PyBBPETrainer>()?;
     m.add_class::<PyBBPETokenizer>()?;
+    // Encoding 是 encode() 的真实返回类型；必须注册到扩展模块，
+    // 否则 PyO3 能构造对象但 `from bbpe_tokenizer.bbpe_rs import Encoding`
+    // 会失败，类型存根也无法对应运行时。
+    m.add_class::<PyEncoding>()?;
     m.add_class::<PyTextFileReader>()?; // 注册新增的类
     m.add_class::<PyJsonlFileReader>()?; // 注册新增的类
     m.add_class::<PyLineIter>()?;
@@ -2652,6 +2890,9 @@ fn bbpe_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // R6-1 P2：取消令牌与程序化取消异常
     m.add_class::<PyCancelToken>()?;
     m.add("TrainingCancelled", m.py().get_type::<TrainingCancelled>())?;
+    m.add("CorpusFileError", m.py().get_type::<CorpusFileError>())?;
+    m.add("ModelLoadError", m.py().get_type::<ModelLoadError>())?;
+    m.add("ModelSaveError", m.py().get_type::<ModelSaveError>())?;
     m.add_function(wrap_pyfunction!(init_rust_logger, m)?)?;
     // 单独采样（等价 CLI `bbpe sample`）
     m.add_function(wrap_pyfunction!(py_sample_lines, m)?)?;

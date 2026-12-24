@@ -110,6 +110,17 @@ pub(crate) fn floor_char_boundary(s: &str, i: usize) -> usize {
     i
 }
 
+/// An empty source pattern cannot cover any nonempty input. Coverage by a
+/// nonempty pattern still depends on the actual input at runtime.
+pub(crate) fn check_nonempty_pattern(pattern: &str) -> Result<(), BbpeError> {
+    if pattern.is_empty() {
+        return Err(BbpeError::InvalidRuntimeConfig(
+            "pre_tokenizer_pattern 不能为空".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct PreTokenizer {
     regex: Regex, // <-- 将正则编译后保存在实例中
@@ -120,7 +131,7 @@ pub struct PreTokenizer {
 }
 
 impl PreTokenizer {
-    /// 接收一个传入的正则字符串并将其编译为极其高效的引擎。
+    /// 编译非空正则字符串。对实际输入的覆盖在严格预分词时检查。
     /// chunk 上限取默认值 [`DEFAULT_MAX_CHUNK_BYTES`]。
     pub fn new(pattern: &str) -> Result<Self, BbpeError> {
         Self::with_max_chunk_bytes(pattern, DEFAULT_MAX_CHUNK_BYTES)
@@ -132,6 +143,7 @@ impl PreTokenizer {
     /// `max_chunk_bytes = 0` 会被视为"不切分"（交由调用方保证 chunk 可控），
     /// 但通常应保持 ≥ 64 以避免产生超长 chunk 撑爆内存。
     pub fn with_max_chunk_bytes(pattern: &str, max_chunk_bytes: usize) -> Result<Self, BbpeError> {
+        check_nonempty_pattern(pattern)?;
         // 获取或初始化全局缓存池
         let cache = REGEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
@@ -167,8 +179,7 @@ impl PreTokenizer {
         self.max_chunk_bytes
     }
 
-    /// 本实例的预分词正则（R4-23：供 `BBPETrainer::set_pre_tokenizer`
-    /// 把实际预分词器同步回 state/config，避免三者静默分叉）。
+    /// 本实例的预分词正则原文。
     pub fn pattern(&self) -> &str {
         // regex 不提供取回源串的 API，故由构造时一并保存
         &self.pattern
@@ -259,14 +270,14 @@ impl PreTokenizer {
             // 次要但仍需处理：运行期错误（如回溯超限）此前被静默丢弃
             let mat = mat_result.map_err(|e| {
                 BbpeError::PreTokenize(format!(
-                    "预分词正则运行期失败（通常回溯超限；请简化 pattern 或缩短输入行）: {e}"
+                    "预分词正则在已覆盖 {covered_to} 字节后运行失败（通常回溯超限；请简化 pattern 或缩短输入行）: {e}"
                 ))
             })?;
             let (m_start, m_end) = (mat.start(), mat.end());
 
             if m_start < covered_to {
                 return Err(BbpeError::PreTokenize(format!(
-                    "预分词正则产出了**重叠**匹配（上一个匹配结束于 {covered_to}，下一个始于 {m_start}）—— \
+                    "预分词正则产出了**重叠**匹配（上一个匹配结束于字节 {covered_to}，下一个始于字节 {m_start}）—— \
                      请检查 pattern 是否可匹配空串或存在自重叠"
                 )));
             }
@@ -474,5 +485,112 @@ mod tests {
         assert_eq!(floor_char_boundary(s, 2), 0);
         assert_eq!(floor_char_boundary(s, 3), 3);
         assert_eq!(floor_char_boundary(s, 99), s.len());
+    }
+}
+
+/// I7 并行预分词的安全切点（§20.4 修正版）。
+///
+/// 仅对 `DEFAULT_PATTERN` 成立：分支 1–5 不匹配换行，分支 6 为 `\s+`。
+/// 当 `\n` 两侧都不是 Unicode 空白时，该换行自成一个 `\s+` chunk，
+/// 在其后切分不改变匹配结果（offset 加段基址）。
+///
+/// 空白判断必须与正则的 `\s`（Unicode `White_Space`）一致：用 `char::is_whitespace()`，
+/// **不能**用 `is_ascii_whitespace()`——`U+3000`、`U+00A0` 等 ASCII 判为非空白，
+/// 正则却会把 `\n` 与它们合并为一个 `\s+` chunk，切开后 ID 发生分歧（§20.3 反例 1）。
+///
+/// 返回 `target-1` 个切点（字节位置，切在 `\n` 之后），按均匀目标间隔挑选；
+/// 安全切点不足时返回更少（极端情况为 0，即不分段）。
+pub fn safe_split_points(text: &str, target: usize) -> Vec<usize> {
+    safe_split_points_cancel(text, target, None).expect("无取消令牌时切点扫描不会失败")
+}
+
+pub(crate) fn safe_split_points_cancel(
+    text: &str,
+    target: usize,
+    cancel: crate::tokenizer::CancelCheck<'_>,
+) -> Result<Vec<usize>, BbpeError> {
+    let n = text.len();
+    if target <= 1 || n < 2 {
+        return Ok(Vec::new());
+    }
+    let mut pts = Vec::new();
+    let step = (n / target).max(1);
+    let mut i = step - 1;
+    // 换行稀疏时也定期检查取消；找到切点可直接跳到下个目标位置。
+    while i < n - 1 {
+        if crate::tokenizer::cancelled(cancel) {
+            return Err(BbpeError::InferenceCancelled(cancel.unwrap().reason()));
+        }
+        let end = (i + 65536).min(n - 1);
+        while i < end {
+            if text.as_bytes()[i] == b'\n'
+                && text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                && text[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+            {
+                pts.push(i + 1);
+                if pts.len() + 1 == target {
+                    return Ok(pts);
+                }
+                i += step;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    Ok(pts)
+}
+
+#[cfg(test)]
+mod parallel_split_tests {
+    //! 并行预分词的安全切点不变量：各段分别预分词的结果（含 offset）必须与整串一致。
+    use super::*;
+
+    fn tokenize_all(pt: &PreTokenizer, text: &str) -> Vec<(Vec<u8>, usize)> {
+        let mut v = Vec::new();
+        pt.tokenize_with_checked(text, |b, o| v.push((b.to_vec(), o)))
+            .unwrap();
+        v
+    }
+
+    #[test]
+    fn parallel_split_matches_serial_on_mixed_text() {
+        let pt = PreTokenizer::new(DEFAULT_PATTERN).unwrap();
+        let text: String = (0..2000)
+            .map(|i| match i % 5 {
+                0 => format!("人工智能 {i}\n"),
+                1 => format!("the quick brown fox {i}\n\n"),
+                2 => format!("  indented\tline {i}\n"),
+                3 => format!("\n\n{i}\n"),
+                _ => format!("a{i}b\n"),
+            })
+            .collect();
+        let serial = tokenize_all(&pt, &text);
+        for target in [2usize, 3, 8, 64] {
+            let pts = safe_split_points(&text, target);
+            let mut bounds = vec![0usize];
+            bounds.extend(pts.iter().copied());
+            bounds.push(text.len());
+            let mut par: Vec<(Vec<u8>, usize)> = Vec::new();
+            for w in bounds.windows(2) {
+                let (s, e) = (w[0], w[1]);
+                pt.tokenize_with_checked(&text[s..e], |b, o| par.push((b.to_vec(), o + s)))
+                    .unwrap();
+            }
+            assert_eq!(serial, par, "target={target} pts={pts:?}");
+        }
+    }
+
+    #[test]
+    fn no_safe_point_returns_empty() {
+        assert!(safe_split_points("", 8).is_empty());
+        assert!(safe_split_points("abc", 1).is_empty());
+        // 全是空行：没有"两侧非空白"的 \n
+        assert!(safe_split_points("\n\n\n\n", 4).is_empty());
     }
 }

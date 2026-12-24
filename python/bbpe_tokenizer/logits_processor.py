@@ -6,19 +6,24 @@ from .core import BBTokenizer
 
 class UTF8StrictLogitsProcessor(LogitsProcessor):
     """
-    依靠底层 Rust 预计算的 O(1) 状态机，在 GPU 侧掩盖非法 UTF-8 字节。
-    大幅降低流式输出中的中文字节断裂/乱码概率。
+    使用 Rust 预计算的状态，在 CPU 或 GPU 张量上约束 UTF-8 前导/延续字节。
+    安装 `bbpe_tokenizer[logits]` 以获取 `torch` 和 `transformers`。例如：
 
-    R4-17（保证边界，勿夸大）：本处理器保证的是 —— 在掩码全程生效、没有
-    其它 LogitsProcessor 绕过它的前提下，生成序列不会出现"悬空的多字节
-    前导字节"（每个字符的延续字节数必须被后续 token 补齐）。Rust 侧 FSM
-    已把 C0/C1（overlong）与 F5–F7（超出 U+10FFFF）排除出合法前导字节，
-    因此这些非法序列不会被放行。但它**不是**完整的 UTF-8 校验器：
-    surrogate / 超范围标量等形态取决于词表内容，请以 decode 结果为准。
+        tokenizer = BBTokenizer.from_pretrained("checkpoint")
+        processor = UTF8StrictLogitsProcessor(tokenizer, device="cpu")
 
-    命名说明（第五轮收敛）：类名中的 "Strict" 是历史名称，实际保证是
-    **前导字节级**（非法前导不开启悬空 + 悬空必须补齐），而非序列级
-    完整 UTF-8 合法性。为兼容已有 API 保留原名；所有文档声明均按此口径。
+    此处接收的是 `BBTokenizer` 包装类，不是 `BBPETokenizer` 原生单文件类；
+    `device` 应与 logits 张量设备一致，默认值 `"cuda"` 为历史兼容保留。
+
+    在掩码生效且未被其他 LogitsProcessor 绕过时，若继续生成，下一个 token
+    必须符合前缀的延续字节状态。字符边界仍允许选出合法前导；外部长度上限
+    （如 `max_new_tokens`）、停止条件或中断不保证结尾停在字符边界。例如，
+    前缀 `[97]`（`a`）后仍可选出 `228`（`0xE4`，欠两个延续字节）；
+    若立刻停止，`tokenizer.decode([97, 228])` 会得到 `a�`。
+
+    Rust 状态机不会把 C0/C1 或 F5–F7 当成能开启挂起状态的合法前导，但
+    并不保证屏蔽所有含非法字节的 token，也不校验 surrogate 等 Unicode 标量。
+    类名中的 "Strict" 是历史名称；这不是完整的 UTF-8 序列校验。
     """
 
     def __init__(self, tokenizer: BBTokenizer, batch_size: int = 1, device: str = "cuda"):

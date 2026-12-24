@@ -5,6 +5,7 @@
 // 日常训练**不需要它**：`bbpe train --sample-rate ...` 已把采样内建（见 train.rs）。
 // 只有当你需要"同一份样本训多个模型"或"做 rate₁ ⊆ rate₂ 嵌套对照"时才用本命令。
 
+use super::util::stdoutln;
 use super::util::{
     CliResult, TempFileGuard, commit_staged_outputs, ensure_parent, human_bytes, same_path,
 };
@@ -22,6 +23,7 @@ struct Args {
     heldout_rate: f64,
     heldout_seed: u64,
     max_bytes: u64,
+    json: bool,
 }
 
 fn parse(args: Vec<String>) -> Result<Args, String> {
@@ -34,6 +36,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         heldout_rate: 0.0,
         heldout_seed: 43,
         max_bytes: u64::MAX,
+        json: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -59,6 +62,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--max-bytes: {e}"))?
             }
+            "--json" => a.json = true,
             other => return Err(format!("未知参数: {other}")),
         }
     }
@@ -81,14 +85,14 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 a.input
             ));
         }
-        if same_path(h, &a.train_out) {
-            return Err(format!(
-                "--heldout-out 与 --train-out 指向同一个文件（{h}）：两者内容不同，共路径会互相覆盖"
-            ));
-        }
     }
     if a.heldout_rate > 0.0 && a.heldout_out.is_none() {
         return Err("--heldout-rate > 0 时必须同时提供 --heldout-out".into());
+    }
+    if a.heldout_rate == 0.0 && a.heldout_out.is_some() {
+        return Err(
+            "提供了 --heldout-out 但 --heldout-rate = 0：请指定正比率或去掉 --heldout-out".into(),
+        );
     }
     if !(0.0..=1.0).contains(&a.rate) {
         return Err("--rate 必须在 [0,1]".into());
@@ -96,10 +100,18 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
     if !(0.0..=1.0).contains(&a.heldout_rate) {
         return Err("--heldout-rate 必须在 [0,1]".into());
     }
+    let mut outputs = vec![("--train-out", a.train_out.as_str())];
+    if let Some(path) = a.heldout_out.as_deref() {
+        outputs.push(("--heldout-out", path));
+    }
+    super::util::validate_output_paths(&outputs)?;
     Ok(a)
 }
 
 pub fn run(args: Vec<String>) -> CliResult {
+    if super::util::check_args("sample", &args)? {
+        return Ok(());
+    }
     let a = parse(args)?;
     let cancel = super::util::sigint_cancel_token();
     ensure_parent(&a.train_out)?;
@@ -150,43 +162,66 @@ pub fn run(args: Vec<String>) -> CliResult {
     }
     commit_staged_outputs(&mut staged_outputs)?;
 
-    if s.total_bytes >= a.max_bytes {
-        println!("[截断] 已达 --max-bytes 上限");
+    if a.json {
+        let value = serde_json::json!({
+            "input": a.input,
+            "train_out": a.train_out,
+            "heldout_out": a.heldout_out,
+            "rate": a.rate,
+            "seed": a.seed,
+            "heldout_rate": a.heldout_rate,
+            "heldout_seed": a.heldout_seed,
+            "max_bytes": a.max_bytes,
+            "budget_reached": s.total_bytes >= a.max_bytes,
+            "budget_unit": "physical_line_bytes",
+            "total_lines": s.total_lines,
+            "total_bytes": s.total_bytes,
+            "train_lines": s.train_lines,
+            "train_bytes": s.train_bytes,
+            "held_lines": s.held_lines,
+            "held_bytes": s.held_bytes,
+        });
+        super::util::write_json(&value)?;
+        return Ok(());
     }
 
-    println!("== bbpe sample（行级采样） ==");
-    println!(
+    if s.total_bytes >= a.max_bytes {
+        stdoutln!("[截断] 已达 --max-bytes 上限")?;
+    }
+
+    stdoutln!("== bbpe sample（行级采样） ==")?;
+    stdoutln!(
         "  输入: {} | 总行 {} | 总字节 {}",
         a.input,
         s.total_lines,
         human_bytes(s.total_bytes)
-    );
-    println!(
+    )?;
+    stdoutln!(
         "  训练集: {} | {} 行 | {}（实际率 {:.2}%，seed={}）",
         a.train_out,
         s.train_lines,
         human_bytes(s.train_bytes),
         s.train_bytes as f64 / s.total_bytes.max(1) as f64 * 100.0,
         a.seed
-    );
+    )?;
     if let Some(p) = &a.heldout_out {
-        println!(
+        stdoutln!(
             "  held-out: {} | {} 行 | {}（率 {:.3}%，seed={}，与训练集互斥）",
             p,
             s.held_lines,
             human_bytes(s.held_bytes),
             a.heldout_rate * 100.0,
             a.heldout_seed
-        );
+        )?;
     }
-    println!();
+    stdoutln!()?;
     // R4-22：下一步建议不能再带 --sample-rate —— 本命令产出的 train_out
     // **已经**是采样结果，再采样就是对样本二次抽样（rate² 效应），
     // 与"复用这份样本训练"的意图相反。
-    println!("  下一步（样本已采集，直接全量精确训练，请勿再次 --sample-rate）：");
-    println!(
+    stdoutln!("  下一步（样本已采集，直接全量精确训练，请勿再次 --sample-rate）：")?;
+    stdoutln!(
         "    bbpe train --input {} --vocab 150256 --output vocab.json",
         a.train_out
-    );
+    )?;
     Ok(())
 }

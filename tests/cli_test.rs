@@ -4,15 +4,16 @@
 //
 //   ① 单一入口：不传 `--sample-rate` 即全量精确训练（meta.sampling 缺省）；
 //      传了就**真的采样**，且出身信息由程序据实写入（不靠人工转录）。
-//   ② 单位统一：train / sweep / cut 三处的词表规模都是**总词表**（256 + K）。
+//   ② 单位统一：train / sweep / cut 三处的词表规模都是**普通词表**（256 + K）。
 //   ③ 一次构建：所有子命令由同一个 `bbpe` 二进制提供。
 //
 // 说明：用 `env!("CARGO_BIN_EXE_bbpe")` 直接跑构建产物，不依赖 PATH。
 
 use bbpe_rs::tokenizer::BpeState;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 fn bbpe() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bbpe"))
@@ -146,7 +147,7 @@ fn t1_full_training_writes_no_sampling_meta() {
     );
 
     let st = BpeState::load(model.to_str().unwrap()).expect("加载模型失败");
-    assert_eq!(st.vocab.len(), 520, "总词表口径：--vocab 520 ⟹ 520 项");
+    assert_eq!(st.vocab.len(), 520, "普通词表口径：--vocab 520 ⟹ 520 项");
     assert!(
         st.meta.as_ref().and_then(|m| m.sampling.clone()).is_none(),
         "全量训练不应写 sampling"
@@ -231,7 +232,7 @@ fn t2_sampled_training_writes_exclusive_meta() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ③ 单位统一：cut 的 --vocab 与 train 同口径（总词表），不再需要心算 256+K
+/// ③ 单位统一：cut 的 --vocab 与 train 同口径（普通词表），不再需要心算 256+K
 #[test]
 fn t3_cut_shares_unit_with_train() {
     let dir = tmpdir("cut");
@@ -281,7 +282,7 @@ fn t3_cut_shares_unit_with_train() {
     assert_eq!(
         st.vocab.len(),
         300,
-        "cut --vocab 300 ⟹ 词表 300 项（总词表口径）"
+        "cut --vocab 300 ⟹ 词表 300 项（普通词表口径）"
     );
     assert_eq!(st.merges.len(), 44, "300 - 256 = 44 merges");
     // 出身信息必须继承
@@ -290,7 +291,7 @@ fn t3_cut_shares_unit_with_train() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ④ sweep：总词表口径 + `--export-at` 直接产出模型（免手算、免第二次命令）
+/// ④ sweep：普通词表口径 + `--export-at` 直接产出模型（免手算、免第二次命令）
 #[test]
 fn t4_sweep_uses_total_vocab_and_exports() {
     let dir = tmpdir("sweep");
@@ -334,7 +335,7 @@ fn t4_sweep_uses_total_vocab_and_exports() {
     let exported = dir.join("vocab_300.json");
     assert!(exported.exists(), "--export-at 300 应产出 vocab_300.json");
     let st = BpeState::load(exported.to_str().unwrap()).unwrap();
-    assert_eq!(st.vocab.len(), 300, "导出的模型也必须是总词表口径");
+    assert_eq!(st.vocab.len(), 300, "导出的模型也必须是普通词表口径");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -395,7 +396,7 @@ fn t6_inspect_validate_only_exit_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ⑦ B2：CLI 的"推论 7 判据"必须与模型自述的 `end_reason` 一致，不能反推。
+/// ⑦ B2：CLI 的停止原因必须与模型自述的 `end_reason` 一致，不能反推。
 ///
 /// 回归背景：`train` 曾用 `actual_merges >= target_merges` **反推**终止原因，
 /// 而"提前终止"在 M2 之后有三种成因。于是语料合并空间耗尽
@@ -451,7 +452,7 @@ fn t7_inference_7_reads_real_end_reason() {
 
     // 判据不得把终止原因归给 min_frequency（与模型自述矛盾）
     assert!(
-        !stdout.contains("才是终止原因"),
+        !stdout.contains("min_frequency_terminated"),
         "no_more_pairs 时不得输出「min_frequency 才是终止原因」：\n{stdout}"
     );
     assert!(
@@ -513,7 +514,7 @@ fn t8_early_stop_reports_min_frequency() {
         "min_frequency 高于一切 pair 频次 ⟹ 必须是 min_frequency_terminated"
     );
     assert!(
-        stdout.contains("才是终止原因"),
+        stdout.contains("min_frequency_terminated"),
         "min_frequency 早停时不得改报 no_more_pairs：\n{stdout}"
     );
     assert!(
@@ -522,4 +523,815 @@ fn t8_early_stop_reports_min_frequency() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn run_json(output: Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout 必须只有 JSON")
+}
+
+fn train_fixture(dir: &Path, vocab: &str) -> (PathBuf, PathBuf) {
+    let corpus = dir.join("corpus.txt");
+    let model = dir.join("m.json");
+    std::fs::write(&corpus, "ab ab hello world\n".repeat(100)).unwrap();
+    let report = run_json(
+        bbpe()
+            .args([
+                "train",
+                "--input",
+                corpus.to_str().unwrap(),
+                "--format",
+                "text",
+                "--vocab",
+                vocab,
+                "--output",
+                model.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["corpus"]["total_lines"], 100);
+    assert_eq!(report["sampling"], serde_json::Value::Null);
+    assert!(report["peak_rss_bytes"].as_u64().is_some());
+    (corpus, model)
+}
+
+#[test]
+fn ux24_train_preflights_and_preserves_only_committed_samples() {
+    let dir = tmpdir("ux_preflight");
+    let (corpus, model) = train_fixture(&dir, "280");
+    let model_old = std::fs::read(&model).unwrap();
+    let sample = dir.join("sample.txt");
+    std::fs::write(&sample, "OLD").unwrap();
+    let s = sample.to_str().unwrap();
+    let execute = |extra: &[&str]| {
+        bbpe()
+            .args([
+                "train",
+                "--input",
+                corpus.to_str().unwrap(),
+                "--output",
+                model.to_str().unwrap(),
+                "--vocab",
+                "280",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for (args, diagnostic) in [
+        (
+            &["--format", "typo", "--sample-rate", "1", "--sample-out", s][..],
+            "--format",
+        ),
+        (
+            &[
+                "--format",
+                "text",
+                "--pattern",
+                "[",
+                "--sample-rate",
+                "1",
+                "--sample-out",
+                s,
+            ][..],
+            "pattern",
+        ),
+        (&["--sample-out", s][..], "--sample-rate 1"),
+        (
+            &["--max-bytes", "18446744073709551615"][..],
+            "--sample-rate 1",
+        ),
+        (
+            &["--max-bytes", "0", "--sample-rate", "1", "--sample-out", s][..],
+            "--max-bytes",
+        ),
+        (
+            &["--sample-rate", "0", "--sample-out", s][..],
+            "--sample-rate",
+        ),
+        (
+            &["--heldout-rate", "1", "--heldout-out", s][..],
+            "--heldout-rate",
+        ),
+        (
+            &[
+                "--sample-rate",
+                "1",
+                "--sampling-rate",
+                "0.5",
+                "--sample-out",
+                s,
+            ][..],
+            "--sampling-rate",
+        ),
+    ] {
+        let out = execute(args);
+        assert!(!out.status.success(), "unexpected success: {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(diagnostic), "{args:?}: {err}");
+        assert_eq!(std::fs::read(&sample).unwrap(), b"OLD");
+        assert_eq!(std::fs::read(&model).unwrap(), model_old);
+    }
+    // Syntactically valid JSONL mode on a text corpus fails in the trainer,
+    // after a successful physical-line sample has been committed.
+    let failed = execute(&["--sample-rate", "1", "--sample-out", s, "--max-bytes", "1"]);
+    assert!(!failed.status.success());
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(err.contains("已提交并保留采样输出"), "{err}");
+    assert!(err.contains("--format text"), "应保留格式误选提示: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&sample).unwrap(),
+        "ab ab hello world\n"
+    );
+    assert_eq!(std::fs::read(&model).unwrap(), model_old);
+
+    let report = run_json(execute(&[
+        "--format",
+        "text",
+        "--sample-rate",
+        "1",
+        "--sample-out",
+        s,
+        "--max-bytes",
+        "1",
+        "--json",
+    ]));
+    assert_eq!(report["corpus"]["total_lines"], 1);
+    assert_eq!(report["sampling"]["rate"], 1.0);
+    let held = dir.join("held.txt");
+    let report = run_json(execute(&[
+        "--format",
+        "text",
+        "--heldout-rate",
+        "0.2",
+        "--heldout-out",
+        held.to_str().unwrap(),
+        "--sample-out",
+        s,
+        "--json",
+    ]));
+    assert_eq!(report["sampling"]["rate"], 1.0);
+    let (train, held) = (read_lines(&sample), read_lines(&held));
+    assert!(!held.is_empty());
+    assert_eq!(train.len() + held.len(), 100);
+    assert_eq!(report["corpus"]["total_lines"], train.len());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ur24_train_rejects_conflicting_output_plans_before_writes() {
+    let dir = tmpdir("ur24_outputs");
+    std::fs::write(dir.join("corpus.txt"), "ab ab hello world\n".repeat(100)).unwrap();
+    std::fs::write(dir.join("old.txt"), b"OLD").unwrap();
+    std::fs::write(dir.join("parent-file"), b"KEEP").unwrap();
+    std::fs::create_dir(dir.join("existing-dir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("existing-dir", dir.join("alias-dir")).unwrap();
+    let entries = || -> HashSet<_> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    let before = entries();
+    let check = |output, heldout, diagnostic| {
+        let out = bbpe()
+            .current_dir(&dir)
+            .args([
+                "train",
+                "--input",
+                "corpus.txt",
+                "--format",
+                "text",
+                "--vocab",
+                "280",
+                "--sample-rate",
+                "1",
+                "--sample-out",
+                "old.txt",
+                "--heldout-rate",
+                "0.2",
+                "--output",
+                output,
+                "--heldout-out",
+                heldout,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{output:?}, {heldout:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(diagnostic), "{output:?}, {heldout:?}: {err}");
+        assert_eq!(entries(), before, "无效请求不能创建新目录或文件");
+        assert_eq!(std::fs::read(dir.join("old.txt")).unwrap(), b"OLD");
+        assert_eq!(std::fs::read(dir.join("parent-file")).unwrap(), b"KEEP");
+    };
+    check("m.json", "m.json/held.txt", "祖先关系");
+    check("missing/../m.json", "m.json/held.txt", "祖先关系");
+    check("m.json/held.txt", "m.json", "祖先关系");
+    check("model-x/", "held.txt", "--output");
+    check("m.json", "existing-dir", "是目录");
+    check("m.json", "parent-file/held.txt", "不是目录");
+    #[cfg(unix)]
+    check("m.json", "missing/../parent-file/../held.txt", "不是目录");
+    #[cfg(unix)]
+    check(
+        "alias-dir/m.json",
+        "existing-dir/m.json/held.txt",
+        "祖先关系",
+    );
+    #[cfg(windows)]
+    check("M.json", "m.json/held.txt", "祖先关系");
+    check("m.json", "./old.txt", "同一个输出文件");
+    check("m.json", "", "--heldout-out");
+    #[cfg(unix)]
+    {
+        check("future", "future/../held.txt", "需要用作目录");
+        check("future", "future/sub/../../held.txt", "需要用作目录");
+        check("future/sub/../../m.json", "future", "需要用作目录");
+        check("future/sub/../../future", "held.txt", "需要用作目录");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fur24_01_sample_rejects_backtracked_directory_conflicts_before_writes() {
+    let dir = tmpdir("fur24_sample_conflicts");
+    let corpus = b"ab ab hello world\n".repeat(100);
+    std::fs::write(dir.join("corpus.txt"), &corpus).unwrap();
+    std::fs::write(dir.join("old.txt"), b"OLD").unwrap();
+    let entries = || -> HashSet<_> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    let before = entries();
+    for (train, held) in [
+        ("future/../old.txt", "future"),
+        ("future", "future/sub/../../old.txt"),
+    ] {
+        let out = bbpe()
+            .current_dir(&dir)
+            .args([
+                "sample",
+                "--input",
+                "corpus.txt",
+                "--rate",
+                "1",
+                "--heldout-rate",
+                "0.2",
+                "--train-out",
+                train,
+                "--heldout-out",
+                held,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{train:?}, {held:?}: {out:?}");
+        assert_eq!(entries(), before, "无效请求不能创建新目录或文件");
+        assert_eq!(std::fs::read(dir.join("old.txt")).unwrap(), b"OLD");
+        assert_eq!(std::fs::read(dir.join("corpus.txt")).unwrap(), corpus);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--train-out")
+                && err.contains("--heldout-out")
+                && err.contains("需要用作目录"),
+            "{train:?}, {held:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fur24_01_sample_allows_existing_directories_and_resolves_symlink_before_dotdot() {
+    let dir = tmpdir("fur24_sample_legal_dotdot");
+    std::fs::write(dir.join("corpus.txt"), "ab ab hello world\n".repeat(100)).unwrap();
+    std::fs::create_dir(dir.join("existing-dir")).unwrap();
+    std::fs::create_dir_all(dir.join("real/inner")).unwrap();
+    std::os::unix::fs::symlink("real/inner", dir.join("alias-dir")).unwrap();
+    let out = bbpe()
+        .current_dir(&dir)
+        .args([
+            "sample",
+            "--input",
+            "corpus.txt",
+            "--rate",
+            "1",
+            "--heldout-rate",
+            "0.2",
+            "--train-out",
+            "existing-dir/../sample.txt",
+            "--heldout-out",
+            "alias-dir/../sample.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    let train = read_lines(&dir.join("sample.txt"));
+    let held = read_lines(&dir.join("real/sample.txt"));
+    assert!(!train.is_empty() && !held.is_empty());
+    assert_eq!(train.len() + held.len(), 100);
+    assert!(dir.join("alias-dir").is_symlink());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fur24_03_sample_rejects_heldout_path_at_zero_rate_before_writes() {
+    let dir = tmpdir("fur24_sample_zero_heldout");
+    let fixtures = [
+        ("corpus.txt", &b"ab ab hello world\n"[..]),
+        ("train.txt", &b"OLD TRAIN"[..]),
+        ("held.txt", &b"OLD HELD"[..]),
+    ];
+    for (path, bytes) in fixtures {
+        std::fs::write(dir.join(path), bytes).unwrap();
+    }
+    let entries = || -> HashSet<_> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    let before = entries();
+    let sample = |extra: &[&str]| {
+        bbpe()
+            .current_dir(&dir)
+            .args([
+                "sample",
+                "--input",
+                "corpus.txt",
+                "--train-out",
+                "train.txt",
+                "--heldout-out",
+                "held.txt",
+                "--rate",
+                "0",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for extra in [&[][..], &["--heldout-rate", "0"][..]] {
+        let out = sample(extra);
+        assert!(!out.status.success(), "{extra:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--heldout-rate") && err.contains("--heldout-out"),
+            "{err}"
+        );
+        assert_eq!(entries(), before);
+        for (path, bytes) in fixtures {
+            assert_eq!(std::fs::read(dir.join(path)).unwrap(), bytes);
+        }
+    }
+    let out = sample(&["--heldout-rate", "0.2", "--max-bytes", "0"]);
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["total_lines"], 0);
+    assert_eq!(report["total_bytes"], 0);
+    assert_eq!(entries(), before);
+    assert_eq!(
+        std::fs::read(dir.join("corpus.txt")).unwrap(),
+        fixtures[0].1
+    );
+    assert!(std::fs::read(dir.join("train.txt")).unwrap().is_empty());
+    assert!(std::fs::read(dir.join("held.txt")).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ux24_sweep_preflights_every_output_and_orders_effective_vocab() {
+    let dir = tmpdir("ux_sweep");
+    let (corpus, model) = train_fixture(&dir, "260");
+    let m = model.to_str().unwrap();
+    let source_model = std::fs::read(&model).unwrap();
+    let corpus_bytes = std::fs::read(&corpus).unwrap();
+    let collision = dir.join("m_259.json");
+    let first = dir.join("m_257.json");
+    let sweep = |held: &Path, extra: &[&str]| {
+        bbpe()
+            .args([
+                "sweep",
+                "--model",
+                m,
+                "--held-out",
+                held.to_str().unwrap(),
+                "--format",
+                "text",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&collision, &corpus_bytes).unwrap();
+    let bad = sweep(&collision, &["--vocabs", "257", "--export-at", "257,259"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("--held-out") && err.matches(collision.to_str().unwrap()).count() >= 2,
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&collision).unwrap(), corpus_bytes);
+    std::fs::remove_file(&collision).unwrap();
+    std::fs::hard_link(&corpus, &collision).unwrap();
+    let bad = sweep(&corpus, &["--vocabs", "257", "--export-at", "257,259"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains(corpus.to_str().unwrap()) && err.contains(collision.to_str().unwrap()),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&collision).unwrap(), corpus_bytes);
+    std::fs::remove_file(&collision).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&corpus, &collision).unwrap();
+        let bad = sweep(&corpus, &["--vocabs", "257", "--export-at", "257,259"]);
+        assert!(!bad.status.success());
+        assert!(collision.is_symlink());
+        std::fs::remove_file(&collision).unwrap();
+    }
+    std::fs::hard_link(&model, &collision).unwrap();
+    let bad = sweep(&corpus, &["--vocabs", "257", "--export-at", "257,259"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("--model") && err.contains(m), "{err}");
+    assert_eq!(std::fs::read(&collision).unwrap(), source_model);
+    std::fs::remove_file(&collision).unwrap();
+    std::fs::create_dir(&collision).unwrap();
+    let bad = sweep(&corpus, &["--vocabs", "257", "--export-at", "257,259"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("--export-at") && err.contains("目录"), "{err}");
+    assert!(!first.exists(), "末档确定无效时不得导出首档");
+    assert!(collision.is_dir());
+    std::fs::remove_dir(&collision).unwrap();
+    assert!(!sweep(&corpus, &["--export-at", "259,259"]).status.success());
+    assert!(
+        !sweep(&corpus, &["--max-bytes", "0", "--export-at", "257"])
+            .status
+            .success()
+    );
+    assert!(!first.exists() && !collision.exists());
+    assert_eq!(std::fs::read(&model).unwrap(), source_model);
+    assert_eq!(std::fs::read(&corpus).unwrap(), corpus_bytes);
+
+    let report = run_json(sweep(
+        &corpus,
+        &[
+            "--vocabs",
+            "260,257,999,257,259",
+            "--max-bytes",
+            "1",
+            "--json",
+        ],
+    ));
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["ordinary_vocab_size"], 257);
+    assert_eq!(rows[1]["ordinary_vocab_size"], 259);
+    assert_eq!(rows[2]["ordinary_vocab_size"], 260);
+    assert_eq!(
+        rows[0]["requested_vocab_sizes"],
+        serde_json::json!([257, 257])
+    );
+    assert_eq!(
+        rows[2]["requested_vocab_sizes"],
+        serde_json::json!([260, 999])
+    );
+    assert_eq!(rows[0]["bytes"], "ab ab hello world".len());
+    assert_eq!(rows[0]["relative_improvement_pct"], 0.0);
+    assert!(rows[0]["marginal_improvement_pct_per_1k_merges"].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ur24_version_matches_for_all_independent_commands() {
+    let expected = format!("bbpe {}\n", env!("CARGO_PKG_VERSION"));
+    for (subcommand, binary) in [
+        ("train", env!("CARGO_BIN_EXE_train")),
+        ("sample", env!("CARGO_BIN_EXE_sample")),
+        ("cut", env!("CARGO_BIN_EXE_cut")),
+        ("sweep", env!("CARGO_BIN_EXE_sweep")),
+        ("compare", env!("CARGO_BIN_EXE_compare")),
+        ("inspect", env!("CARGO_BIN_EXE_inspect")),
+        ("encode", env!("CARGO_BIN_EXE_encode")),
+        ("decode", env!("CARGO_BIN_EXE_decode")),
+    ] {
+        for flag in ["--version", "-V"] {
+            for out in [
+                bbpe().arg(flag).output().unwrap(),
+                bbpe().args([subcommand, flag]).output().unwrap(),
+                Command::new(binary).arg(flag).output().unwrap(),
+            ] {
+                assert!(
+                    out.status.success() && out.stderr.is_empty(),
+                    "{subcommand} {flag}: {out:?}"
+                );
+                assert_eq!(out.stdout, expected.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn ur24_typed_values_do_not_swallow_options() {
+    let dir = tmpdir("ur24_values");
+    let (_, model) = train_fixture(&dir, "260");
+    let execute = |args: &[&str]| bbpe().current_dir(&dir).args(args).output().unwrap();
+    let train = [
+        "train",
+        "--input",
+        "corpus.txt",
+        "--format",
+        "text",
+        "--vocab",
+        "260",
+        "--output",
+    ];
+    for flag in ["--json", "--help", "--version", "--sampling-seed", ""] {
+        let out = execute(&[train.as_slice(), &[flag]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(err.contains("--output 缺少参数 FILE"), "{err}");
+        if !flag.is_empty() {
+            assert!(err.contains(&format!("./{flag}")), "{err}");
+            assert!(!dir.join(flag).exists());
+        }
+    }
+    let literal = execute(&[train.as_slice(), &["./--json", "--json"]].concat());
+    assert_eq!(run_json(literal)["output"], "./--json");
+    assert!(dir.join("--json").is_file());
+    for (args, expected) in [
+        (&["train", "--vocab", "--json"][..], "--vocab 缺少参数"),
+        (
+            &["train", "--sample-rate", "-0.5", "--input", "corpus.txt"][..],
+            "实际 -0.5",
+        ),
+        (
+            &["inspect", "--migrate", "m.json", "--pattern", "(?s).+"][..],
+            "--migrate 缺少参数 OUT",
+        ),
+        (
+            &["inspect", "", "--validate-only"][..],
+            "模型文件路径不能为空",
+        ),
+        (
+            &["compare", "--a", "--b", "m.json"][..],
+            "--a 缺少参数 MODEL",
+        ),
+        (
+            &["decode", "--model", "m.json", "--ids", "--raw"][..],
+            "--ids 缺少参数 IDS",
+        ),
+        (
+            &["decode", "--model", "m.json", "--ids", "-1", "--raw"][..],
+            "-1",
+        ),
+    ] {
+        let out = execute(args);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expected) && !err.contains("-1 不是合法整数"),
+            "{err}"
+        );
+    }
+    assert!(model.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ux24_help_duplicates_and_library_errors_do_not_exit_host() {
+    let version = bbpe().arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap(),
+        format!("bbpe {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    for command in [
+        "train", "sample", "cut", "sweep", "compare", "inspect", "encode", "decode",
+    ] {
+        let direct = bbpe().args([command, "--help"]).output().unwrap();
+        assert!(direct.status.success() && direct.stderr.is_empty());
+        let help = bbpe().args(["help", command]).output().unwrap();
+        assert!(help.status.success() && help.stderr.is_empty());
+        assert_eq!(direct.stdout, help.stdout);
+        assert!(String::from_utf8_lossy(&help.stdout).contains(&format!("用法: bbpe {command}")));
+    }
+    assert_eq!(bbpe().output().unwrap().status.code(), Some(2));
+    for (args, needle) in [
+        (
+            &[
+                "encode", "--model", "missing", "--text", "a", "--text", "b", "--json",
+            ][..],
+            "--text",
+        ),
+        (
+            &["inspect", "missing", "model", "--validate-only"][..],
+            "多余位置参数",
+        ),
+        (
+            &[
+                "inspect",
+                "--migrate",
+                "missing",
+                "target",
+                "--validate-only",
+                "--pattern",
+                "(?s).+",
+            ][..],
+            "互斥",
+        ),
+    ] {
+        let out = bbpe().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{out:?}"
+        );
+    }
+    let no_command = bbpe_rs::cli::run(&[]).unwrap_err();
+    assert!(no_command.is::<bbpe_rs::cli::dispatch::MissingCommand>());
+    let dir = tmpdir("ux_no_exit");
+    let model = dir.join("invalid.json");
+    let invalid = serde_json::json!({"vocab": {}, "merges": {}, "added_tokens": {}, "pre_tokenizer_pattern": "(?s).+"});
+    std::fs::write(&model, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(
+        bbpe_rs::cli::run(&[
+            "inspect".into(),
+            model.to_str().unwrap().into(),
+            "--validate-only".into()
+        ])
+        .is_err()
+    );
+    assert_eq!(
+        bbpe()
+            .args(["inspect", model.to_str().unwrap(), "--validate-only"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ur24_decode_propagates_broken_output() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tmpdir("ur24_stdout");
+    let (_, model) = train_fixture(&dir, "260");
+    for mode in ["--raw", "--json"] {
+        let command = || {
+            let mut cmd = bbpe();
+            cmd.args([
+                "decode",
+                "--model",
+                model.to_str().unwrap(),
+                "--ids",
+                "97",
+                mode,
+            ]);
+            cmd
+        };
+        let check = |output: Output| {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                err.contains("写入 stdout 失败") && !err.contains("panicked"),
+                "{err}"
+            );
+        };
+        #[cfg(target_os = "linux")]
+        check(
+            command()
+                .stdout(
+                    std::fs::File::options()
+                        .write(true)
+                        .open("/dev/full")
+                        .unwrap(),
+                )
+                .output()
+                .unwrap(),
+        );
+        // A connected Unix stream with the peer already closed produces EPIPE
+        // deterministically, without racing a second process reading a pipe.
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        check(command().stdout(OwnedFd::from(writer)).output().unwrap());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ux24_machine_output_and_decode_pipeline() {
+    let dir = tmpdir("ux_pipeline");
+    let (corpus, model) = train_fixture(&dir, "260");
+    let m = model.to_str().unwrap();
+    let report = run_json(
+        bbpe()
+            .args(["inspect", m, "--validate-only", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["ordinary_vocab_size"], 260);
+    assert_eq!(report["target_vocab_size"], 260);
+    assert_eq!(report["id_span"], 260);
+
+    let sample = dir.join("sample.txt");
+    let report = run_json(
+        bbpe()
+            .args([
+                "sample",
+                "--input",
+                corpus.to_str().unwrap(),
+                "--train-out",
+                sample.to_str().unwrap(),
+                "--rate",
+                "1",
+                "--max-bytes",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["total_bytes"], "ab ab hello world\n".len());
+    assert_eq!(report["train_lines"], 1);
+    let cut = dir.join("cut.json");
+    let report = run_json(
+        bbpe()
+            .args([
+                "cut",
+                "--model",
+                m,
+                "--output",
+                cut.to_str().unwrap(),
+                "--vocab",
+                "257",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["ordinary_vocab_size"], 257);
+    assert_eq!(report["target_vocab_size"], 260);
+    let report = run_json(
+        bbpe()
+            .args(["compare", "--a", m, "--b", cut.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["merge_sequences_equal"], false);
+    assert_eq!(report["first_divergence_index_base"], 0);
+
+    let decode = |input: &[u8]| {
+        let mut child = bbpe()
+            .args(["decode", "--model", m, "--ids-stdin", "--raw"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for text in ["", "中文\n第二行", "--help", "hello\n"] {
+        let encoded = bbpe()
+            .args(["encode", "--model", m, "--text", text, "--json"])
+            .output()
+            .unwrap();
+        assert!(encoded.status.success(), "{encoded:?}");
+        let decoded = decode(&encoded.stdout);
+        assert!(decoded.status.success(), "{decoded:?}");
+        assert_eq!(decoded.stdout, text.as_bytes());
+    }
+    let invalid = decode(br#"{"ids":[-5]}"#);
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    let default = bbpe()
+        .args(["decode", "--model", m, "--ids", "97"])
+        .output()
+        .unwrap();
+    assert!(default.status.success());
+    assert_eq!(default.stdout, b"a\n");
+    let empty = bbpe()
+        .args(["decode", "--model", m, "--ids", "", "--raw"])
+        .output()
+        .unwrap();
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

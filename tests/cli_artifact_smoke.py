@@ -56,10 +56,13 @@ def check(name: str, fn) -> None:
     print(f"PASS {name}{(' | ' + detail) if detail else ''}")
 
 
-def run_bin(binary: Path, args: list[str], cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
+def run_bin(
+    binary: Path, args: list[str], cwd: Path, timeout: int = 120, *, stdin: str | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [str(binary), *args],
         cwd=cwd,
+        input=stdin,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -195,7 +198,7 @@ def main(argv: list[str]) -> int:
                 print(f"  - {failure}")
             return 1
         assert binary is not None
-        binary = Path(binary)
+        binary = binary.resolve()
 
         if prefix:
             def api_not_installed():
@@ -218,6 +221,32 @@ def main(argv: list[str]) -> int:
             return "help exit 0"
 
         check("help", help_ok)
+
+        def subcommand_help():
+            before = set(root.iterdir())
+            for name in ("train", "sample", "inspect", "encode", "decode", "compare", "cut", "sweep"):
+                direct = run_bin(binary, [name, "--help"], root)
+                short = run_bin(binary, [name, "-h"], root)
+                routed = run_bin(binary, ["help", name], root)
+                for proc in (direct, short, routed):
+                    assert proc.returncode == 0 and not proc.stderr, (name, proc.stderr)
+                    assert f"bbpe {name}" in proc.stdout, (name, proc.stdout)
+                assert direct.stdout == short.stdout == routed.stdout, name
+            assert set(root.iterdir()) == before, "帮助命令不得写文件"
+            return "8 个子命令帮助一致"
+
+        check("subcommand-help", subcommand_help)
+
+        def program_version():
+            proc = run_bin(binary, ["--version"], root)
+            assert proc.returncode == 0 and not proc.stderr, proc.stderr
+            name, version = proc.stdout.split()
+            assert name == "bbpe" and version[0].isdigit(), proc.stdout
+            if args.expect_version:
+                assert version == args.expect_version, proc.stdout
+            return version
+
+        check("program-version", program_version)
 
         def noargs_exit_2():
             proc = run_bin(binary, [], root)
@@ -283,6 +312,26 @@ def main(argv: list[str]) -> int:
                 return f"ids={ids}"
 
             check("encode-decode-roundtrip", roundtrip)
+
+            def raw_pipeline():
+                for text in ("", "中文\n下一行"):
+                    enc = run_bin(
+                        binary, ["encode", "--model", str(model), "--text", text, "--json"], root
+                    )
+                    assert enc.returncode == 0, enc.stderr
+                    dec = run_bin(
+                        binary, ["decode", "--model", str(model), "--ids-stdin", "--raw"],
+                        root, stdin=enc.stdout,
+                    )
+                    assert dec.returncode == 0 and dec.stdout == text, (dec.stdout, dec.stderr)
+                bad = run_bin(
+                    binary, ["decode", "--model", str(model), "--ids-stdin", "--raw"],
+                    root, stdin='{"ids":[123456789]}',
+                )
+                assert bad.returncode != 0 and not bad.stdout, (bad.stdout, bad.stderr)
+                return "空串、多行 UTF-8、未知 ID"
+
+            check("encode-json-decode-stdin", raw_pipeline)
 
     if FAILS:
         print(f"\n❌ CLI 安装产物冒烟失败 {len(FAILS)} 项")

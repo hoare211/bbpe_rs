@@ -31,6 +31,8 @@ from .core import BBTokenizer
 
 # 【Rust 扩展】：TrainerConfig / RuntimeConfig / Reader 等
 from .bbpe_rs import (
+    BBPETokenizer,
+    Encoding,
     BBPETrainer,
     TrainerConfig,
     RuntimeConfig,
@@ -40,6 +42,9 @@ from .bbpe_rs import (
     PatternFlavor,
     CancellationToken,
     TrainingCancelled,
+    CorpusFileError,
+    ModelLoadError,
+    ModelSaveError,
     # 只读连续编码结果：避免大批量 ID 物化成 list[int]
     TokenBuffer,
     DLPackTokens,
@@ -81,6 +86,8 @@ __all__ = [
     # 高级业务层
     "TokenizerGlobalConfig",
     "BBTokenizer",
+    "BBPETokenizer",
+    "Encoding",
     "TokenBuffer",
     "DLPackTokens",
     "UTF8StrictLogitsProcessor",
@@ -99,6 +106,9 @@ __all__ = [
     # 训练取消（R6-1 P2）
     "CancellationToken",
     "TrainingCancelled",
+    "CorpusFileError",
+    "ModelLoadError",
+    "ModelSaveError",
     "interruptible",
 ]
 
@@ -171,7 +181,15 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import importlib
 
-    mod = importlib.import_module(f".{target[0]}", __name__)
+    try:
+        mod = importlib.import_module(f".{target[0]}", __name__)
+    except ModuleNotFoundError as exc:
+        if exc.name in ("torch", "transformers"):
+            raise ModuleNotFoundError(
+                f"{name} 需要 torch 和 transformers；请安装 bbpe_tokenizer[logits]",
+                name=exc.name,
+            ) from exc
+        raise
     value = getattr(mod, target[1])
     # 缓存到模块字典，后续取用不再走 __getattr__
     globals()[name] = value

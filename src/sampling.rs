@@ -129,7 +129,7 @@ where
 pub fn sample_lines_cancel<R, W>(
     reader: &mut R,
     train_out: &mut W,
-    mut held_out: Option<&mut W>,
+    held_out: Option<&mut W>,
     p: SampleParams,
     cancel: Option<&crate::cancel::CancelToken>,
 ) -> std::io::Result<SampleStats>
@@ -137,6 +137,34 @@ where
     R: BufRead,
     W: Write,
 {
+    sample_lines_with_context(reader, train_out, held_out, p, cancel).map_err(|(_, err)| err)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SampleOperation {
+    Validate,
+    Cancel,
+    Read,
+    WriteTrain,
+    WriteHeldout,
+    FlushTrain,
+    FlushHeldout,
+}
+
+pub(crate) fn sample_lines_with_context<R: BufRead, W: Write>(
+    reader: &mut R,
+    train_out: &mut W,
+    mut held_out: Option<&mut W>,
+    p: SampleParams,
+    cancel: Option<&crate::cancel::CancelToken>,
+) -> Result<SampleStats, (SampleOperation, std::io::Error)> {
+    use SampleOperation::*;
+    let invalid = |message: String| {
+        (
+            Validate,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, message),
+        )
+    };
     let SampleParams {
         rate,
         seed,
@@ -145,29 +173,24 @@ where
         max_bytes,
     } = p;
     if !(0.0..=1.0).contains(&rate) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("rate 必须在 [0,1]，实际 {rate}"),
-        ));
+        return Err(invalid(format!("rate 必须在 [0,1]，实际 {rate}")));
     }
     if !(0.0..=1.0).contains(&heldout_rate) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("heldout_rate 必须在 [0,1]，实际 {heldout_rate}"),
-        ));
+        return Err(invalid(format!(
+            "heldout_rate 必须在 [0,1]，实际 {heldout_rate}"
+        )));
     }
     if heldout_rate > 0.0 && held_out.is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "heldout_rate > 0 时必须提供 held-out 输出（否则命中行会被静默丢弃）",
+        return Err(invalid(
+            "heldout_rate > 0 时必须提供 held-out 输出（否则命中行会被静默丢弃）".into(),
         ));
     }
 
     let check_cancel = || {
         if cancel.is_some_and(|c| c.is_cancelled()) {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "采样被取消",
+            Err((
+                Cancel,
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "采样被取消"),
             ))
         } else {
             Ok(())
@@ -183,24 +206,15 @@ where
 
     while stats.total_bytes < max_bytes {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| (Read, e))?;
         if n == 0 {
             break;
         }
         stats.total_lines += 1;
         stats.total_bytes += n as u64;
 
-        // R6-1 P3：预读阶段的取消检查点（4096 行 ≈ 毫秒级响应）。
-        // 用 ErrorKind::Interrupted 与真实 IO 故障区分，调用方据此映射成取消。
         if stats.total_lines % 4096 == 0 {
-            if let Some(c) = cancel {
-                if c.is_cancelled() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "采样被取消",
-                    ));
-                }
-            }
+            check_cancel()?;
         }
 
         // 关键：① 先掷 held-out —— 命中则绝不进入训练集，两者严格不相交；
@@ -212,21 +226,21 @@ where
             stats.held_lines += 1;
             stats.held_bytes += n as u64;
             if let Some(w) = held_out.as_mut() {
-                w.write_all(&buf)?;
+                w.write_all(&buf).map_err(|e| (WriteHeldout, e))?;
             }
         } else if u_train < rate {
             stats.train_lines += 1;
             stats.train_bytes += n as u64;
-            train_out.write_all(&buf)?;
+            train_out.write_all(&buf).map_err(|e| (WriteTrain, e))?;
         }
 
         if stats.total_bytes >= max_bytes {
             break;
         }
     }
-    train_out.flush()?;
+    train_out.flush().map_err(|e| (FlushTrain, e))?;
     if let Some(w) = held_out.as_mut() {
-        w.flush()?;
+        w.flush().map_err(|e| (FlushHeldout, e))?;
     }
     check_cancel()?;
     Ok(stats)

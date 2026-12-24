@@ -9,7 +9,10 @@
 顺序与默认值以 Rust 侧 `#[pyo3(signature = ...)]` 为准。
 """
 
+from os import PathLike
 from typing import Any, Iterator, Optional, Sequence
+
+_StrPath = str | PathLike[str]
 
 EXPERIMENTAL_FEATURES: list[str]
 
@@ -45,9 +48,13 @@ class DLPackTokens:
                    copy: Optional[bool] = None) -> Any: ...
 
 class Encoding:
-    ids: list[int]
-    tokens: list[str]
-    offsets: list[tuple[int, int]]
+    """编码结果；offsets 是 UTF-8 字节半开区间，不是字符下标。"""
+    @property
+    def ids(self) -> list[int]: ...
+    @property
+    def tokens(self) -> list[str]: ...
+    @property
+    def offsets(self) -> list[tuple[int, int]]: ...
 
 class PreTokenizer:
     """预分词器：pattern 的直接载体，可在编码前验证切分口径。"""
@@ -100,7 +107,7 @@ class LineIterator(Iterator[str]):
     def __next__(self) -> str: ...
 
 class TextFileReader:
-    def __init__(self, filepath: str) -> None: ...
+    def __init__(self, filepath: _StrPath) -> None: ...
     def iter_lines(self) -> LineIterator: ...
     @property
     def filepath(self) -> str: ...
@@ -112,14 +119,14 @@ class TextFileReader:
 class JsonlFileReader:
     # 该类型没有 #[new]，只能用下面的静态构造器创建
     @staticmethod
-    def static_text(filepath: str) -> JsonlFileReader: ...
+    def static_text(filepath: _StrPath) -> JsonlFileReader: ...
     @staticmethod
     def static_conversations(
-        filepath: str, separator: str = "\n"
+        filepath: _StrPath, separator: str = "\n"
     ) -> JsonlFileReader: ...
     @staticmethod
     def dynamic(
-        filepath: str, schema: dict[str, tuple[str, str]]
+        filepath: _StrPath, schema: dict[str, tuple[str, str]]
     ) -> JsonlFileReader: ...
     def iter_lines(self) -> LineIterator: ...
     @property
@@ -139,7 +146,15 @@ class CancellationToken:
     @property
     def merges_done(self) -> int: ...
 
-class TrainingCancelled(RuntimeError): ...
+class TrainingCancelled(RuntimeError):
+    reason: str
+    merges_done: int
+    elapsed_secs: float
+    corpus_stats: dict[str, int]
+
+class CorpusFileError(RuntimeError): ...
+class ModelLoadError(ValueError): ...
+class ModelSaveError(RuntimeError): ...
 
 class BBPETrainer:
     def __init__(
@@ -150,7 +165,6 @@ class BBPETrainer:
     def train(
         self,
         reader: TextFileReader | JsonlFileReader,
-        *,
         cancel_token: Optional[CancellationToken] = None,
         timeout: Optional[float] = None,
         sample_rate: Optional[float] = None,
@@ -159,8 +173,8 @@ class BBPETrainer:
         oom_precheck: Optional[bool] = None,
         heldout_rate: float = 0.0,
         heldout_seed: int = 43,
-        heldout_out: Optional[str] = None,
-        sample_out: Optional[str] = None,
+        heldout_out: Optional[_StrPath] = None,
+        sample_out: Optional[_StrPath] = None,
     ) -> dict[str, int]:
         """训练。返回语料统计：
 
@@ -169,14 +183,14 @@ class BBPETrainer:
         """
 
     def set_pre_tokenizer(self, pre_tokenizer: PreTokenizer) -> None: ...
-    def save(self, filepath: str, no_meta: bool = False) -> None: ...
+    def save(self, filepath: _StrPath, no_meta: bool = False) -> None: ...
     def wait_cleanup(self) -> None: ...
     def reset(self) -> None: ...
     def is_trained(self) -> bool: ...
 
 class BBPETokenizer:
     def __init__(
-        self, filepath: str, allow_legacy: bool = False, validate: bool = True
+        self, filepath: _StrPath, allow_legacy: bool = False, validate: bool = True
     ) -> None: ...
     def encode(
         self, text: str, allowed_special: Optional[Sequence[str]] = None
@@ -221,16 +235,26 @@ class BBPETokenizer:
     @property
     def vocab_size(self) -> int: ...
     @property
+    def ordinary_vocab_size(self) -> int: ...
+    @property
+    def special_token_count(self) -> int: ...
+    @property
+    def actual_merges(self) -> int: ...
+    @property
+    def target_vocab_size(self) -> Optional[int]: ...
+    @property
+    def id_span(self) -> int: ...
+    @property
     def pattern(self) -> str: ...
     @property
     def format(self) -> Optional[str]: ...
     @property
     def format_version(self) -> Optional[int]: ...
-    def save(self, filepath: str, no_meta: bool = False) -> None: ...
+    def save(self, filepath: _StrPath, no_meta: bool = False) -> None: ...
 
 def compare_models(
-    path_a: str,
-    path_b: str,
+    path_a: _StrPath,
+    path_b: _StrPath,
     *,
     at: Optional[Sequence[int]] = None,
     allow_legacy: bool = False,
@@ -249,18 +273,19 @@ def compare_models(
     """
 
 def sample_lines(
-    input_path: str,
-    train_out: str,
+    input_path: _StrPath,
+    train_out: _StrPath,
     *,
     rate: float,
     seed: int = 42,
     max_bytes: Optional[int] = None,
     heldout_rate: float = 0.0,
     heldout_seed: int = 43,
-    heldout_out: Optional[str] = None,
+    heldout_out: Optional[_StrPath] = None,
 ) -> dict[str, int]:
     """单独采一次样（等价 CLI `bbpe sample`）。
 
+    正的 `heldout_rate` 与 `heldout_out` 必须成对；无效组合抛 `ValueError`，不改写已有输出。
     返回 `total_lines` / `total_bytes` / `train_lines` / `train_bytes`
     / `held_lines` / `held_bytes`。
     """

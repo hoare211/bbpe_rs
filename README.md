@@ -14,7 +14,7 @@ deterministic Rust core. A model is a plain JSON file carrying its own
 provenance (git commit, corpus statistics, pre-tokenizer pattern) and is
 validated for self-consistency on load.
 
-> **Status: 0.5.5 (pre-1.0).** The model format is stable; the public API may
+> **Status: 0.6.0 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
 中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。
@@ -40,118 +40,130 @@ validated for self-consistency on load.
 - **Rust core without `unsafe`** — FFI-specific `unsafe` is isolated in the
   Python binding layer.
 
+## Installation
+
+| I want to use… | Install | What you get |
+|---|---|---|
+| Python only | `python -m pip install bbpe_tokenizer` | Python API, no CLI or Torch |
+| CLI only | `python -m pip install bbpe_tokenizer_cli` | Native `bbpe` only; no Python API or runtime imports |
+| Python and CLI | `python -m pip install "bbpe_tokenizer[cli]"` | Python API and the matching native `bbpe` |
+| Rust library | `cargo add bbpe_rs` | Rust API, no PyO3 by default; see the [crate documentation](https://docs.rs/bbpe_rs/) |
+| CLI via Cargo | `cargo install bbpe_rs --locked --bin bbpe` | Only `bbpe` on `PATH`, not generic names such as `cut` |
+
+The pip packages require Python 3.8+ to install. Installing a matching wheel
+requires no Rust toolchain; source builds use Rust 1.85+ (edition 2024).
+The `full` release archive also ships the eight standalone subcommands, old
+aliases and four advanced tools; the `v2` demo archive ships only `train` and
+`inspect`. Benchmarks and probes are not alternative supported training APIs.
+See [distribution details](https://github.com/hoare211/bbpe_rs/blob/main/docs/使用说明.md#3-安装与构建).
+
 ## Quick start
 
-Requirements: Rust 1.85+ (edition 2024). Python 3.8+ only for the bindings.
+### CLI
+
+After installing the native `bbpe` command, create a tiny corpus and train:
 
 ```bash
-git clone https://github.com/hoare211/bbpe_rs.git
-cd bbpe_rs
+(
+  set -euo pipefail
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  mkdir -p "$work/output"
+  for _ in $(seq 1 100); do
+    printf 'hello world 你好世界\nbyte pair encoding merges frequent pairs\n'
+  done > "$work/train.txt"
+  model="$work/output/vocab.json"
 
-# CLI only: does not pull in pyo3, builds faster
-cargo build --release --no-default-features
+  bbpe train --input "$work/train.txt" --format text --vocab 300 --output "$model"
+  bbpe inspect "$model" --validate-only
+  bbpe encode --model "$model" --text '你好世界' --json |
+    bbpe decode --model "$model" --ids-stdin --raw
+  printf '\n'
+)
 ```
 
-Create a tiny corpus and train a vocabulary:
-
-```bash
-mkdir -p data output
-for _ in $(seq 1 100); do
-  printf '{"text": "hello world 你好世界"}\n{"text": "byte pair encoding merges frequent pairs"}\n{"text": "分词器需要足够多样的语料"}\n'
-done > data/train.jsonl
-
-./target/release/bbpe train \
-    --input data/train.jsonl --format jsonl \
-    --vocab 300 --output output/vocab.json
-
-./target/release/bbpe inspect output/vocab.json
-./target/release/bbpe encode --model output/vocab.json --text 'hello world'
-./target/release/bbpe decode --model output/vocab.json --ids 104,101,108   # hel
-```
-
-`--vocab 300` means 256 base bytes plus 44 merges. The three repeated lines
-above are only a smoke-test corpus; train on your own data for real use.
-
-The same commands are available as standalone binaries (`train`, `inspect`,
-`encode`, `decode`, …) and as `bbpe <subcommand>`.
+The smoke-test corpus is deliberately small. Without special tokens,
+`--vocab 300` requests up to 44 merges on top of 256 base bytes. To see the
+available options, run `bbpe --help` or `bbpe train --help` (also
+`bbpe help train`). For scripts, use `--json`; `decode --raw` preserves
+whether the decoded text ends in a newline. `bbpe --version` reports the program
+version, not the model's `format_version`. For a source checkout, build just the
+unified command with `cargo build --release --locked --bin bbpe` and invoke
+`./target/release/bbpe` instead.
 
 ### Large corpora
 
+With your own input file `data/large.jsonl` (one `{"text": "..."}` object per line):
+
 ```bash
-./target/release/bbpe train \
+bbpe train \
     --input data/large.jsonl --format jsonl \
     --vocab 100256 --output output/vocab_100k.json \
     --sample-rate 0.2 --heldout-rate 0.005 --heldout-out output/heldout.jsonl
 ```
 
-Without `--sample-rate` the trainer runs an exact full-corpus pass. With it, a
-line-level random sample is used and the held-out split is written separately.
-Peak RSS is approximately `9.2 × training-corpus bytes`; the trainer performs a
-memory pre-check and refuses to start with a suggested down-sampling command
-instead of running into OOM.
+With neither sampling nor a held-out split, training uses the full corpus.
+`--sample-rate` selects a random sample by line. With only `--heldout-rate`
+and `--heldout-out`, all remaining lines are used for training. To use
+`--max-bytes` or keep `--sample-out` without subsampling, pass `--sample-rate 1`.
+The trainer estimates peak RSS as `9.2 × training-corpus bytes` and can reject
+a job before training if the estimated memory exceeds the available budget.
 
 ### Python
 
-```bash
-pip install bbpe_tokenizer
-
-# From a source checkout (Rust 1.85+ required):
-pip install maturin
-maturin develop --release        # or: pip install .
-```
+After installing the Python package, run this standalone example:
 
 ```python
-from bbpe_tokenizer import BBPETokenizer, BBPETrainer, TrainerConfig, JsonlFileReader
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-# Train
-trainer = BBPETrainer(TrainerConfig(vocab_size=100256))
-trainer.train(JsonlFileReader.static_text("data/train.jsonl"))
-trainer.save("output/vocab.json")
+from bbpe_tokenizer import BBPETokenizer, BBPETrainer, TextFileReader, TrainerConfig
 
-# Encode / decode
-tok = BBPETokenizer("output/vocab.json")
-ids = tok.encode_ordinary("hello world")
-print(ids, tok.decode(ids))
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    corpus = root / "train.txt"
+    model = root / "vocab.json"
+    corpus.write_text("hello world 你好世界\n" * 100, encoding="utf-8")
+
+    trainer = BBPETrainer(TrainerConfig(vocab_size=300))
+    trainer.train(TextFileReader(corpus))
+    trainer.save(model)
+
+    tok = BBPETokenizer(model)
+    ids = tok.encode_ordinary("你好世界")
+    assert tok.decode(ids) == "你好世界"
+    print(ids)
 ```
 
-`torch` and `transformers` are optional and only needed for
-`UTF8StrictLogitsProcessor`:
+This block creates its own corpus and output in a temporary directory. It does not
+need the CLI, Torch, or a `PYTHONPATH` override. `BBPETokenizer` is also available
+from `bbpe_tokenizer.bbpe_rs` for callers that prefer the extension module path.
 
-```bash
-pip install "bbpe_tokenizer[logits]"
-```
-
-For large outputs, avoid materializing a Python `list[int]`:
+In the same Python session, `tok` is still usable after the temporary model file
+is removed. For large outputs, avoid materializing a Python `list[int]`:
 
 ```python
-buf = tok.encode_ordinary_parallel_buffer(text, num_threads=8)
+text = "你好世界\n" * 10_000
+buf = tok.encode_ordinary_parallel_buffer(text, num_threads=2)
 view = memoryview(buf)  # read-only, contiguous int32
 ```
 
 `encode_ordinary_dlpack(text)` provides a one-shot CPU int32 handoff for
 `torch.from_dlpack(...)`. NumPy is optional: `pip install "bbpe_tokenizer[numpy]"`.
 
-### CLI
+Installing `bbpe_tokenizer[logits]` adds `torch` and `transformers` for the optional
+`UTF8StrictLogitsProcessor`. Use a `BBTokenizer` wrapper, not the native
+`BBPETokenizer`; the processor constrains UTF-8 byte continuations, not all
+Unicode validity. See the [CPU example](https://github.com/hoare211/bbpe_rs/blob/main/docs/使用说明.md#82-高层-bbtokenizer).
 
-The default Python package does not install a `bbpe` command. Install the native
-CLI together with the Python API through the `cli` extra:
+### Install from source or upgrade
 
-```bash
-pip install "bbpe_tokenizer[cli]"
-```
-
-Or install only the standalone native CLI (no Python API package, no `jinja2`):
-
-```bash
-pip install bbpe_tokenizer_cli
-```
-
-The installed `bbpe` executable is a native binary and does not start Python or
-import the extension module at runtime. Upgrade the combination together with
-`pip install --upgrade "bbpe_tokenizer[cli]"`; extras are not sticky, so include
-`[cli]` on later upgrades. Remove both packages with
-`pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`. If a Cargo-built `bbpe` is
-also on `PATH`, use `command -v bbpe` to confirm which one runs.
+In a source checkout, use `python -m pip install .` for the API, or
+`maturin develop --release` inside an active virtual environment with `maturin`
+installed. To upgrade the combined pip install, keep the extra:
+`python -m pip install --upgrade "bbpe_tokenizer[cli]"`. Remove both packages
+with `python -m pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`. If a Cargo-built
+`bbpe` is also on `PATH`, use `command -v bbpe` to confirm which one runs.
 
 ## Performance
 
@@ -175,10 +187,11 @@ cargo run --release --bin bench -- data/corpus.jsonl 2256 2
 A model is a single JSON document (`format = "bbpe-rs-model"`,
 `format_version = 1`) containing the byte vocabulary, the ordered merge list,
 the pre-tokenizer pattern, special tokens and a `meta` block. Legacy v0 models
-(without `format`/`pre_tokenizer_pattern`) can be migrated:
+(without `format`/`pre_tokenizer_pattern`) can be migrated. Save the original
+training regex in `training-pattern.txt` before running the migration:
 
 ```bash
-bbpe inspect legacy_tokenizer.json --migrate vocab_v1.json --pattern "<training pattern>"
+bbpe inspect --migrate legacy_tokenizer.json vocab_v1.json --pattern "$(cat training-pattern.txt)"
 ```
 
 ## Project layout
@@ -195,13 +208,13 @@ docs/           usage manual (Chinese)
 
 ## Documentation
 
-- [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) — full usage manual: CLI reference,
-  Python API, model contract, troubleshooting (Chinese).
+- [Usage manual](https://github.com/hoare211/bbpe_rs/blob/main/docs/使用说明.md) — CLI reference,
+  Python API, model contract, and troubleshooting (Chinese).
 - [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md) — Chinese README.
 
 ## Publishing (maintainers)
 
-Pushing an exact product tag such as `v0.5.5` triggers
+Pushing an exact product tag such as `v0.6.0` triggers
 [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml). The workflow runs the
 strict release gates, builds platform wheels and sdists for both the Python API
 (`bbpe_tokenizer`) and the native CLI (`bbpe_tokenizer_cli`), installs and smoke

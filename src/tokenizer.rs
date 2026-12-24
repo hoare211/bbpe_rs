@@ -1,4 +1,4 @@
-// src/tokenizer.rs
+// /home/hoare/projects/bbpe_rs/src/tokenizer.rs
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use tracing::info; // 新增
 
 use crate::cancel::{CancelReason, CancelToken};
-use crate::error::BbpeError;
-use crate::pre_tokenizer::PreTokenizer;
+use crate::error::{BatchEncodeError, BbpeError};
+use crate::pre_tokenizer::{PreTokenizer, check_nonempty_pattern};
 
 /// 推理取消检查器：热路径只做一次原子读，`None` 表示不可取消（既有语义不变）。
 ///
@@ -24,6 +24,11 @@ pub type CancelCheck<'a> = Option<&'a CancelToken>;
 /// BPE 合并循环内的取消检查间隔（合并次数）。单次检查是一次 acquire 读，
 /// 这个量级让检查成本落在 1e-4 量级，同时保证长 chunk 可被及时打断。
 const CANCEL_CHECK_MERGES: usize = 1024;
+
+/// P0-3：BPE 初始化 / 输出扫描的取消检查间隔（按处理的字节数计）。
+/// 这两段每次迭代只做一次哈希查表或一次 push，比合并循环更轻；取与
+/// `CANCEL_CHECK_MERGES` 同量级，保证超长无候选 chunk 也能被及时打断。
+const CANCEL_CHECK_SCAN: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -97,8 +102,9 @@ fn is_valid_for_pending(provides: usize, len: usize, pending: usize) -> bool {
 /// **保证边界（第五轮收敛）**：本函数只校验*前导字节区间*
 /// （C2..=DF / E0..=EF / F0..=F4），**不是**序列级完整 UTF-8 校验器：
 /// surrogate（`ED A0 80`）与超范围标量（`F4 90 80 80`）在计数层面仍会被
-/// “当作完整字符消费”。FSM 的承诺是“悬空前导必须被补齐、非法前导不开启
-/// 悬空”，而非杜绝一切非法序列（后者取决于词表内容，以 decode 为准）。
+/// “当作完整字符消费”。继续生成时，FSM 只约束候选 token 续接当前悬空前导；
+/// 调用方若在任意位置外部停止，末尾仍可能留下未完成字符，因此不保证最终输出是
+/// 完整 UTF-8，也不杜绝一切非法序列（后者取决于词表内容，以 decode 为准）。
 /// 所有声明处（Python docstring / 使用说明）均按此口径措辞；类名
 /// `UTF8StrictLogitsProcessor` 为历史名称，保留以兼容 API。
 ///
@@ -225,8 +231,10 @@ struct BpeScratch {
     prev: Vec<isize>,
     next: Vec<isize>,
     deleted: Vec<bool>,
-    offsets: Vec<(usize, usize)>,
     heap: BinaryHeap<MergeItem>,
+    /// 仅 A/B 变体 `BBPE_VARIANT_I3A_OFFSETS=A` 使用（旧逐字节偏移数组）。
+    /// B 路径从不触碰它，保持为空 Vec。
+    legacy_offsets: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -243,12 +251,98 @@ thread_local! {
 // 字节区间，无法直接复用缓存。缓存按 tokenizer 实例隔离（`owner`），避免
 // 同一线程先后使用两个模型时串味。
 const MEMO_MAX_CHUNK: usize = 32; // 只缓存 ≤32 字节的 chunk
-const MEMO_CAP: usize = 200_000; // 每线程最多缓存条目数（约 30~40 MB 上限）
+const MEMO_CAP: usize = 200_000; // A 变体：每线程最多缓存条目数（约 30~40 MB 上限）
+
+// ---------- I4(B)：字节预算 + 分代淘汰（§15.6 判据：表满后丢弃 4.33M 次）----------
+// 大语料实测：固定 200K 条/线程在语料前段就填满，之后 4.33M 次新 chunk 全部被丢弃，
+// 缓存无法适应分布漂移。B 策略：
+//   * 预算按**字节**计（key + value×4 + 每条约 64 B 哈希表开销），不按条目数；
+//   * 分代：新条目进 young；在 young 被再次命中则晋升到 old；young 超过其预算
+//     整代清空（未被再次命中的新条目直接淘汰）；old 超过预算整代清空（热条目会在
+//     下一次 young 命中时重新晋升）。每条记录零额外 bookkeeping，命中只做一次 move；
+//   * 线程数关联：每线程预算 = min(MEMO_BUDGET_PER_THREAD_MAX, 总预算 / 线程数)，
+//     防止 RSS 随 Rayon 线程数线性失控。
+// 热路径无共享原子；诊断计数仍只在 BBPE_DIAG=1 时累加。
+const MEMO_BUDGET_PER_THREAD_MAX: usize = 4 << 20; // 4 MiB
+const MEMO_BUDGET_TOTAL: usize = 32 << 20; // 32 MiB（所有线程合计上限）
+const MEMO_ENTRY_OVERHEAD: usize = 64;
+
+#[inline]
+fn memo_entry_bytes(k: &[u8], v: &[i32]) -> usize {
+    k.len() + v.len() * 4 + MEMO_ENTRY_OVERHEAD
+}
+
+/// I4-C young 条目值：(缓存的 ID 序列, 命中计数)
+type MemoHitCount = (Box<[i32]>, u8);
 
 #[derive(Default)]
 struct ChunkMemo {
     owner: u64,
     map: FxHashMap<Box<[u8]>, Box<[i32]>>,
+    // ---- I4(B) 分代状态 ----
+    young: FxHashMap<Box<[u8]>, Box<[i32]>>,
+    /// I4-C：young 条目带命中计数；第二次命中才晋升，第一次只 +1
+    young_c: FxHashMap<Box<[u8]>, MemoHitCount>,
+    old: FxHashMap<Box<[u8]>, Box<[i32]>>,
+    young_bytes: usize,
+    old_bytes: usize,
+    /// 本线程字节预算（首次使用时按线程数计算并缓存）
+    budget: usize,
+    /// I4-C 随机淘汰的线程本地状态
+    rng: u64,
+}
+
+impl ChunkMemo {
+    #[inline]
+    fn budget(&mut self) -> usize {
+        if self.budget == 0 {
+            let threads = rayon::current_num_threads().max(1);
+            self.budget = MEMO_BUDGET_PER_THREAD_MAX
+                .min(MEMO_BUDGET_TOTAL / threads)
+                .max(256 << 10);
+        }
+        self.budget
+    }
+}
+
+// ---------- I4 诊断：memo 命中/字节统计（§14.5）----------
+// 仅 `BBPE_DIAG=1` 时累加；跨线程求和用原子量（Rayon worker 无法枚举）。
+// `memo_bytes` 是 key+value 的近似驻留字节（不含哈希表开销）。
+static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_INSERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_DROPS_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_OWNER_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// I4 诊断快照（累计值，读取后清零）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MemoStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub drops_full: u64,
+    pub owner_resets: u64,
+    /// key+value 近似驻留字节（可为所有线程之和）
+    pub approx_bytes: i64,
+}
+
+/// 读取并清零 memo 诊断统计（`BBPE_DIAG=1` 时才有非零值）。
+pub fn take_memo_stats() -> MemoStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    MemoStats {
+        hits: MEMO_HITS.swap(0, Relaxed),
+        misses: MEMO_MISSES.swap(0, Relaxed),
+        inserts: MEMO_INSERTS.swap(0, Relaxed),
+        drops_full: MEMO_DROPS_FULL.swap(0, Relaxed),
+        owner_resets: MEMO_OWNER_RESETS.swap(0, Relaxed),
+        approx_bytes: MEMO_BYTES.swap(0, Relaxed),
+    }
+}
+
+#[inline(always)]
+fn memo_diag_enabled() -> bool {
+    crate::trainer::diag_enabled()
 }
 
 thread_local! {
@@ -268,7 +362,7 @@ pub struct Encoding {
 // 详见 `BBPETokenizer::encode_ordinary_batch` 上方的说明。
 
 // =========================================================
-// 模型契约 v1（Model Contract v1）
+// 模型契约 v1（Model Contract v1，见 docs/v2输入输出标准规范技术方案.md §7）
 // =========================================================
 
 /// 模型格式标识。`ExtendedTokenizerModel::format` 的固定值（MUST）。
@@ -313,19 +407,20 @@ pub struct SamplingMeta {
 /// 训练参数与结果（§7.1 `meta.train`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainMeta {
+    /// 原始训练目标（含 special token），不是实际词表条目数。
     pub vocab_size: usize,
     pub min_frequency: u32,
-    /// 实际完成的 merges 条数
+    /// 当前模型实际保留的合并规则数（截断后会更新）。
     pub actual_merges: usize,
-    /// `vocab_size_reached` | `min_frequency_terminated` | `no_more_pairs`
+    /// 原始训练停止的原因；截断不会重新训练，也不会改变此字段。
     ///
-    /// `no_more_pairs`（M2 新增）：候选堆与 global_counts 双双耗尽 ⟹ 真的没有
-    /// 可合并的 pair 了。此前该情形被 `best_pair_u64 == 0` 哨兵误归并进
-    /// `min_frequency_terminated`，导致 NUL 语料下终止原因失真。
+    /// - `vocab_size_reached`：已完成目标所需的合并轮次。
+    /// - `min_frequency_terminated`：最佳候选 pair 的频次低于 `min_frequency`。
+    /// - `no_more_pairs`：没有剩余的可合并 pair。
     pub end_reason: String,
     pub max_chunk_bytes: usize,
-    /// m6：本模型若由更大模型**截断**而来，记录源模型的 `vocab_size`。
-    /// `None` = 直接训练产物。
+    /// m6：首次实际移除合并时记录原始训练目标 `vocab_size`。
+    /// 请求未移除合并时保留原值；`None` 表示未记录截断来源。
     ///
     /// 存在意义：截断后 `vocab_size` 仍是**训练时**的目标值（事实，不应改写），
     /// 但只看 `vocab_size` 会让人误以为模型有那么大。有了 `truncated_from`
@@ -405,9 +500,9 @@ pub struct SaveOptions {
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
     /// 豁免 v0 模型的 `pre_tokenizer_pattern` 缺失（回退 DEFAULT_PATTERN 并打印警告）。
-    /// **仅豁免 Q2**，V1–V5 自洽性校验照常执行（规范 §7.4）。
+    /// **仅豁免 Q2**，V1–V7 自洽性校验照常执行（规范 §7.4）。
     pub allow_legacy: bool,
-    /// 加载时执行 V1–V5 自洽性校验。默认 `true`。
+    /// 加载时执行 V1–V7 自洽性校验。默认 `true`。
     pub validate: bool,
 }
 
@@ -495,6 +590,44 @@ pub(crate) fn create_staging_file(filepath: &str) -> Result<(File, std::path::Pa
 }
 
 impl BpeState {
+    /// 实际词表条目数，包含 special token，不包含未分配的 ID。
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    /// 普通词表规模（256 个基础字节 + 实际合并数），即 `cut` / `sweep` 的 `--vocab` 口径。
+    pub fn ordinary_vocab_size(&self) -> usize {
+        256 + self.actual_merges()
+    }
+
+    /// 已注册的 special token 数。
+    pub fn special_token_count(&self) -> usize {
+        self.special_tokens.len()
+    }
+
+    /// 当前模型实际保留的合并规则数，直接从规则表读取，不依赖元数据。
+    pub fn actual_merges(&self) -> usize {
+        self.merges.len()
+    }
+
+    /// 按原 token ID 索引所需的最小行数（最大非负 ID + 1，无非负 ID 时为 0）。
+    ///
+    /// special token 的原 ID 在早停和截断后保持不变，因此跨度可能大于条目数。
+    pub fn id_span(&self) -> usize {
+        self.vocab
+            .keys()
+            .copied()
+            .max()
+            .and_then(|id| usize::try_from(id).ok())
+            .map_or(0, |id| id + 1)
+    }
+
+    /// 原始训练目标（含 special token）；缺少 `meta.train` 时返回 `None`。
+    /// 此值可能大于实际条目数，且截断不会改变它。
+    pub fn target_vocab_size(&self) -> Option<usize> {
+        Some(self.meta.as_ref()?.train.as_ref()?.vocab_size)
+    }
+
     /// 重建编码热路径用的打包索引。任何改动过 `merges` 的操作都必须调用一次。
     pub(crate) fn rebuild_merges_fast(&mut self) {
         let mut fast = FxHashMap::default();
@@ -520,7 +653,7 @@ impl BpeState {
     /// - `format_version` 缺失 ⟹ v0 旧格式；**未知且 > [`FORMAT_VERSION`]** ⟹ `UnsupportedFormatVersion`
     /// - `pre_tokenizer_pattern` 缺失 ⟹ 默认报错 `MissingPreTokenizerPattern`；
     ///   `allow_legacy = true` 时回退 DEFAULT_PATTERN 并打印警告（**仅豁免此条**）
-    /// - `validate = true` 时执行 V1–V5 自洽性校验
+    /// - `validate = true` 时执行 V1–V7 自洽性校验
     pub fn load_with_options(filepath: &str, opts: LoadOptions) -> Result<Self, BbpeError> {
         let file = File::open(filepath)?;
         let reader = BufReader::new(file);
@@ -576,8 +709,8 @@ impl BpeState {
         let mut vocab = HashMap::new();
         for (k, v) in model.vocab {
             // M1：负 id 必须在此处拒绝。`id as usize` 对负数得到 usize::MAX 量级的巨值，
-            // 会在 BBPETokenizer 的 O(1) 数组构建处越界 panic。V1–V5 只检查"存在性"
-            // 不检查符号，故此处的解析期拒绝是最后一道防线（validate=false 时亦生效）。
+            // 会在 BBPETokenizer 的 O(1) 数组构建处越界 panic。加载时可关闭
+            // 自洽性校验，因此解析本身也必须拒绝负 ID。
             let id = parse_nonneg_id(&k).ok_or_else(|| {
                 BbpeError::InvalidModelFormat(format!("vocab key 不是非负整数 id: {k:?}"))
             })?;
@@ -590,8 +723,7 @@ impl BpeState {
         // C1（2026-10-12 评审）：空 special token（""）无任何语义（零字节、解码为空），
         // 且 AhoCorasick 的空 pattern 在每个字节位都匹配（含 UTF-8 字符内部的延续
         // 字节位置）⟹ encode/encode_parallel 的 `&text[start..end]` 在非字符边界
-        // 切片直接 panic。V1–V5 均不涉及空串，故这是解析期防线（validate=false
-        // 时同样生效），与负 id 的 parse_nonneg_id 拒绝同款。
+        // 切片直接 panic。除了 V6 校验，还须在解析期拒绝（validate=false 时同样生效）。
         for (text, &id) in &special_tokens {
             if text.is_empty() {
                 return Err(BbpeError::InvalidModelFormat(format!(
@@ -646,7 +778,7 @@ impl BpeState {
             legacy_pattern_fallback,
         };
         state.rebuild_merges_fast();
-        // 默认开启自洽性校验（ADR-2）；allow_legacy 仅豁免 pattern 缺失，不豁免 V1–V5（§7.4）
+        // 默认开启自洽性校验；allow_legacy 仅豁免 pattern 缺失，不豁免 V1–V7。
         if opts.validate {
             state.validate()?;
         }
@@ -665,8 +797,17 @@ impl BpeState {
     /// special_tokens 位于词表尾部（id ≥ base_vocab_size），截断会把它们从 vocab 中
     /// 删除；本方法会**重新注入**（与 `BpeState::load` 的行为一致），保证截断后的
     /// state 自身仍满足 V5 —— `validate()` 对 `truncate_to_k` 的产物保持幂等。
+    ///
+    /// 实际移除合并时，若有 `meta.train`，同步更新 `actual_merges`，并在
+    /// `truncated_from` 缺失时记录原始训练目标。若未移除合并，模型和元数据均不变。
+    /// 不会创建缺失的元数据，也不会改变格式版本或 special token ID。
     pub fn truncate_to_k(&mut self, k: usize) -> usize {
         let k = k.min(self.merges.len());
+        // 请求未实际移除任何 merge 时保持真正 no-op：不仅词表和索引，meta
+        // 也不得被改写（尤其不能把一次超范围请求伪装成 cut 产物）。
+        if k == self.merges.len() {
+            return k;
+        }
         let limit = (256 + k) as i32;
         self.vocab.retain(|&id, _| id < limit);
         self.merges.retain(|_, &mut nid| nid < limit);
@@ -677,16 +818,21 @@ impl BpeState {
                 self.vocab.insert(id, text.as_bytes().to_vec());
             }
         }
+        let actual_merges = self.actual_merges();
+        if let Some(train) = self.meta.as_mut().and_then(|meta| meta.train.as_mut()) {
+            train.actual_merges = actual_merges;
+            train.truncated_from.get_or_insert(train.vocab_size);
+        }
         k
     }
 
-    /// 模型自洽性校验 **V1–V5**（规范 §7.3）。任一条不满足 ⟹ [`BbpeError::ModelValidation`]。
+    /// 模型自洽性校验 **V1–V7**。任一条不满足时返回 [`BbpeError::ModelValidation`]。
     ///
     /// 各条均**可从模型自身推导**，不依赖训练时参数（`base_vocab_size` 等在截断后不可恢复，故不采用）：
     /// - V1 vocab 含 0–255 全部基础字节，**且不含负 id**
     /// - V2 每条 merge 的 `(p0, p1)` 与 `new_id` 均在 vocab 中（词表闭合）
     /// - V3 merges 的 `new_id` 集合恰为连续区间 `{256, …, 256+m−1}`（保证"按 id 截断 = 前 k 次合并"）
-    /// - V4 `pre_tokenizer_pattern` 可编译
+    /// - V4 `pre_tokenizer_pattern` 非空且可编译
     /// - V5 `added_tokens` id 互不重复、均大于最大 `new_id`（尾部性质），且字节与 vocab 中同 id 条目一致
     /// - V6 `added_tokens` 文本非空（空 special token 会使 encode panic，C1）
     /// - V7 每条 merge 的产物字节 == `vocab[p0] + vocab[p1]`（R4-6，否则 round-trip 被破坏）
@@ -762,9 +908,12 @@ impl BpeState {
             }
         }
 
-        // ---- V4：pattern 可编译 ----
-        crate::pre_tokenizer::PreTokenizer::new(&self.pre_tokenizer_pattern).map_err(|e| {
-            BbpeError::ModelValidation(format!("V4 违反：pre_tokenizer_pattern 无法编译: {e}"))
+        // ---- V4：pattern 可编译且非空 ----
+        PreTokenizer::new(&self.pre_tokenizer_pattern).map_err(|e| match e {
+            BbpeError::InvalidRuntimeConfig(message) => BbpeError::ModelValidation(format!(
+                "V4 违反：{message}；空正则无法覆盖非空文本。请用 `bbpe inspect --migrate IN OUT --pattern REGEX` 指定训练时使用的非空正则。"
+            )),
+            _ => BbpeError::ModelValidation(format!("V4 违反：pre_tokenizer_pattern 无法编译: {e}")),
         })?;
 
         // ---- V7：merge 产物字节 == 两个输入 token 字节之和（R4-6）----
@@ -871,6 +1020,8 @@ impl BpeState {
         mut check: impl FnMut() -> Result<(), BbpeError>,
     ) -> Result<(), BbpeError> {
         check()?;
+        check_nonempty_pattern(&self.pre_tokenizer_pattern)
+            .map_err(|e| BbpeError::ModelValidation(format!("V4 违反：{e}，拒绝保存")))?;
         // M3：容器用 BTreeMap —— 写出顺序按 key 字典序固定，跨进程/跨运行稳定。
         // 这是 `SaveOptions::no_meta`（"同配置重训可逐字节比对"）得以成立的前提。
         let mut str_vocab = BTreeMap::new();
@@ -1062,6 +1213,38 @@ impl BBPETokenizer {
         &self.state
     }
 
+    /// 实际词表条目数，包含 special token，不包含未分配的 ID。
+    /// 若按原 ID 分配 embedding 行数，请使用 [`Self::id_span`]。
+    pub fn vocab_size(&self) -> usize {
+        self.state.vocab_size()
+    }
+
+    /// 普通词表规模（256 个基础字节 + 实际合并数），不计 special token。
+    pub fn ordinary_vocab_size(&self) -> usize {
+        self.state.ordinary_vocab_size()
+    }
+
+    /// 已注册的 special token 数。
+    pub fn special_token_count(&self) -> usize {
+        self.state.special_token_count()
+    }
+
+    /// 当前模型实际保留的合并规则数。
+    pub fn actual_merges(&self) -> usize {
+        self.state.actual_merges()
+    }
+
+    /// 按原 token ID 索引所需的最小行数（最大 ID + 1，无 ID 时为 0）。
+    /// 早停和截断后 special token 的 ID 不变，跨度可能大于 [`Self::vocab_size`]。
+    pub fn id_span(&self) -> usize {
+        self.state.id_span()
+    }
+
+    /// 原始训练目标（含 special token）；缺少 `meta.train` 时为 `None`。
+    pub fn target_vocab_size(&self) -> Option<usize> {
+        self.state.target_vocab_size()
+    }
+
     /// 校验并完整重建派生缓存，失败时保留当前模型不变。
     pub fn replace_state(&mut self, state: BpeState) -> Result<(), BbpeError> {
         state.validate()?;
@@ -1070,7 +1253,7 @@ impl BBPETokenizer {
         Ok(())
     }
 
-    /// 从磁盘加载模型（严格模式：缺 `pre_tokenizer_pattern` 报错，并执行 V1–V5 校验）。
+    /// 从磁盘加载模型（严格模式：缺 `pre_tokenizer_pattern` 报错，并执行 V1–V7 校验）。
     /// 需要加载 v0 旧模型时用 [`Self::load_with_options`]。
     pub fn load(filepath: &str) -> Result<Self, BbpeError> {
         Self::load_with_options(filepath, LoadOptions::default())
@@ -1089,8 +1272,8 @@ impl BBPETokenizer {
     /// 若各写一份，两边的 FSM/接续表算法迟早漂移 —— 而这类缓存一旦不同步，
     /// 表现是"编码结果随机不对"，极难定位。
     ///
-    /// 入参 state 的合法性由调用方保证（`load_with_options` 已通过 V1–V7 校验；
-    /// 本方法只做**不会 panic** 的最后防线检查：负 id、稀疏大 id）。
+    /// 入参 state 的自洽性由调用方保证；本方法不会代替 [`BpeState::validate`] 执行
+    /// V1–V7 全量校验。需要替换已有分词器状态并验证，请用 [`Self::replace_state`]。
     pub fn from_state(mut state: BpeState) -> Result<Self, BbpeError> {
         // R03（2026-11-20 评审）：`merges_fast` 是 `merges` 的派生索引，编码热路径
         // **只**查它。训练器在内存里累积 `merges` 时不会维护该索引（它由 load /
@@ -1252,33 +1435,23 @@ impl BBPETokenizer {
 
     /// 返回"按 merges 数 `k` 截断"的**新**分词器，`self` 不变（等价于 CLI `cut`）。
     ///
-    /// 语义与 `BpeState::truncate_to_k` 完全一致（k 超出 K_max 自动钳制），
-    /// 并沿用 CLI `cut_loaded` 的 meta 修正规则：`meta.train.actual_merges`
-    /// 改写成截断后的事实，`truncated_from` 只在**首次**截断时记录源规模
-    /// （连续多次截断保留最初训练规模，而不是上一次的中间值）。
+    /// 合并数钳制及元数据更新见 [`BpeState::truncate_to_k`]。
     ///
     /// 之所以返回新实例而非原地修改：模型缓存表（FSM / 接续表 / Aho-Corasick）
     /// 必须与 vocab 同步重建，而 `&mut self` 在共享（`Arc`）场景下不可用。
     pub fn cut_to_merges(&self, k: usize) -> Result<Self, BbpeError> {
         let mut state = self.state.clone();
-        let k = state.truncate_to_k(k);
-        if let Some(meta) = state.meta.as_mut() {
-            if let Some(t) = meta.train.as_mut() {
-                t.actual_merges = k;
-                if t.truncated_from.is_none() {
-                    t.truncated_from = Some(t.vocab_size);
-                }
-            }
-        }
+        state.truncate_to_k(k);
         Self::from_state(state)
     }
 
     /// 返回"改写预分词 pattern"的**新**分词器，`self` 不变。
     ///
     /// 用途：v0 旧模型迁移（`inspect --migrate --pattern`）与"训练时 pattern
-    /// 选错、想在不重训的情况下修正切分口径"的场景。pattern 的**全文覆盖**
-    /// 约束不会在这里校验 —— 编码/训练路径上的 `*_checked` 会硬报错。
+    /// 选错、想在不重训的情况下修正切分口径"的场景。pattern 必须非空且可编译；
+    /// 对实际文本的覆盖由编码/训练路径上的 `*_checked` 在运行时检查。
     pub fn with_pattern(&self, pattern: &str) -> Result<Self, BbpeError> {
+        check_nonempty_pattern(pattern)?;
         let mut state = self.state.clone();
         state.pre_tokenizer_pattern = pattern.to_string();
         Self::from_state(state)
@@ -1306,22 +1479,68 @@ impl BBPETokenizer {
         allowed_special: &HashSet<&str>,
         is_all_allowed: bool,
     ) -> Result<Option<Arc<AhoCorasick>>, BbpeError> {
+        if crate::bench_variant::i1_matcher_legacy() {
+            // A（旧逻辑）：无早退，总是遍历模型侧全部 key。
+            if is_all_allowed {
+                return Ok(Some(self.special_matcher.clone()));
+            }
+            let mut effective: Vec<String> = self
+                .state
+                .special_tokens
+                .keys()
+                .filter(|k| allowed_special.contains(k.as_str()))
+                .cloned()
+                .collect();
+            if effective.is_empty() {
+                return Ok(None);
+            }
+            effective.sort_unstable();
+            return self.build_or_cached_matcher(effective);
+        }
+        // I1：模型没有任何 special 时，无论白名单如何都不可能匹配 —— 直接返回
+        // None，省掉 Arc 克隆与后续整段 AhoCorasick 扫描。
+        if self.state.special_tokens.is_empty() {
+            return Ok(None);
+        }
         if is_all_allowed {
             return Ok(Some(self.special_matcher.clone()));
         }
-        // 未知名称（模型里没有的 special）本来就不可能匹配，直接丢弃
-        let mut effective: Vec<String> = self
-            .state
-            .special_tokens
-            .keys()
-            .filter(|k| allowed_special.contains(k.as_str()))
-            .cloned()
-            .collect();
+        // I1：空白名单早退。此前即使 `allowed_special` 为空，也会遍历全部 special
+        // 的 key 做 `contains`（必然全 false）再 collect 成空 Vec；现在 O(1) 退出。
+        if allowed_special.is_empty() {
+            return Ok(None);
+        }
+        // 未知名称（模型里没有的 special）本来就不可能匹配，直接丢弃。
+        // I1：遍历**较小**的集合求交集；遍历模型侧时不克隆 key，只在确有命中后
+        // 才复制字符串。大多数模型 special 个数远小于调用方白名单里的未知名称数，
+        // 反之亦然 —— 两侧都取最小。
+        let mut effective: Vec<String> = if self.state.special_tokens.len() <= allowed_special.len()
+        {
+            self.state
+                .special_tokens
+                .keys()
+                .filter(|k| allowed_special.contains(k.as_str()))
+                .cloned()
+                .collect()
+        } else {
+            allowed_special
+                .iter()
+                .filter(|k| self.state.special_tokens.contains_key(**k))
+                .map(|k| (*k).to_string())
+                .collect()
+        };
         if effective.is_empty() {
             return Ok(None);
         }
         effective.sort_unstable();
+        self.build_or_cached_matcher(effective)
+    }
 
+    /// 查缓存或构建白名单 matcher（新旧 `matcher_for` 共用，确保 A/B 只差交集逻辑）。
+    fn build_or_cached_matcher(
+        &self,
+        effective: Vec<String>,
+    ) -> Result<Option<Arc<AhoCorasick>>, BbpeError> {
         {
             let cache = self
                 .allowed_matcher
@@ -1358,6 +1577,8 @@ impl BBPETokenizer {
     //   - `strict = false`（本方法）：保持历史行为，大声报警 + 尽力返回；
     //   - `strict = true`（[`Self::encode_checked`]）：返回 `Err`，
     //     供训练/评估/绑定层把"整行未被完整切分"变成显式失败。
+    /// 兼容用的尽力编码；出错时可能返回不完整结果。
+    /// 新代码请用 [`Self::encode_checked`] 检测失败。
     pub fn encode(
         &self,
         text: &str,
@@ -1542,6 +1763,8 @@ impl BBPETokenizer {
     // tracing::error）后返回**不完整**结果（已切出的 chunk 有效，缺失部分
     // 静默丢弃），签名不返回 Result 是历史 API 约束。需要机器可感知错误的
     // 调用方（Python 绑定、训练/评估）一律用 [`Self::encode_ordinary_checked`]。
+    /// 兼容用的尽力编码（仅普通文本 ID）；出错时报警并可能返回部分结果。
+    /// 新代码请用 [`Self::encode_ordinary_checked`] 检测失败。
     pub fn encode_ordinary(&self, text: &str) -> Vec<i32> {
         let mut ids: Vec<i32> = Vec::new();
         if let Err(e) = self.encode_ordinary_into(text, &mut ids, None) {
@@ -1682,6 +1905,14 @@ impl BBPETokenizer {
         crate::inference_runtime::check_process().map_err(BbpeError::CapacityExceeded)?;
         if cancelled(cancel) {
             return Err(cancel_error(cancel));
+        }
+        // I1：短请求前移分流。此前先做 special 扫描并把**全部** ChunkJob 物化进
+        // Vec，之后才按 5000 字节阈值选择串行 —— 短请求因此白付任务数组与借用
+        // 记录的成本。现在在收集任何任务之前直接走串行实现：它按同一
+        // `matcher_for` 语义逐段产出 special/normal，输出顺序与原短路径逐字段一致，
+        // 且同样"取消优先于预分词错误"。阈值保持 5000 字节不变（方案要求首轮不改）。
+        if text.len() < 5000 && !crate::bench_variant::i1_dispatch_legacy() {
+            return self.encode_with_mode(text, allowed_special, allow_all_special, strict, cancel);
         }
         let mut jobs = Vec::new();
         // R4-4：严格模式下记住首个预分词错误（收集任务的主线程无 `?` 可用）
@@ -1909,6 +2140,63 @@ impl BBPETokenizer {
         self.encode_ordinary_parallel_checked_cancel(text, num_threads, None)
     }
 
+    /// I7(B) 核心：在已进入的池内按实际容量分段，各段并行"预分词 + BPE"，按段序拼接。
+    /// 必须在 `pool_cache::with_*` 的闭包内调用，使 `rayon::current_num_threads()`
+    /// 反映实际池容量。None 让调用方沿用整串预分词 + 并行 BPE，并保留全局错误位置。
+    fn i7_encode_segmented(
+        &self,
+        text: &str,
+        cancel: CancelCheck<'_>,
+    ) -> Result<Option<Vec<i32>>, BbpeError> {
+        let cap = rayon::current_num_threads();
+        if cap <= 1 {
+            return Ok(None);
+        }
+        let target = cap
+            .checked_mul(4)
+            .ok_or_else(|| BbpeError::CapacityExceeded(format!("分段数溢出：池容量 {cap} × 4")))?;
+        let mut bounds = crate::pre_tokenizer::safe_split_points_cancel(text, target, cancel)?;
+        if bounds.is_empty() {
+            return Ok(None);
+        }
+        bounds.insert(0, 0);
+        bounds.push(text.len());
+        let results: Result<Vec<_>, BbpeError> = bounds
+            .par_windows(2)
+            .map(|w| {
+                if cancelled(cancel) {
+                    return Err(cancel_error(cancel));
+                }
+                let seg = &text[w[0]..w[1]];
+                let mut ids = Vec::with_capacity(seg.len() / 2);
+                self.pre_tokenizer
+                    .tokenize_with_checked_cancel(seg, cancel, |bytes, _| {
+                        self.bpe_core_ordinary(bytes, &mut ids, cancel);
+                    })?;
+                Ok(ids)
+            })
+            .collect();
+        if cancelled(cancel) {
+            return Err(cancel_error(cancel));
+        }
+        let parts = match results {
+            Err(BbpeError::PreTokenize(_)) => return Ok(None),
+            other => other?,
+        };
+        Self::join_i7_parts(parts, cancel).map(Some)
+    }
+
+    fn join_i7_parts(parts: Vec<Vec<i32>>, cancel: CancelCheck<'_>) -> Result<Vec<i32>, BbpeError> {
+        let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        for part in parts {
+            out.extend(part);
+            if cancelled(cancel) {
+                return Err(cancel_error(cancel));
+            }
+        }
+        Ok(out)
+    }
+
     /// [`Self::encode_ordinary_parallel_checked`] 的可取消版本。
     pub fn encode_ordinary_parallel_checked_cancel(
         &self,
@@ -1917,6 +2205,41 @@ impl BBPETokenizer {
         cancel: CancelCheck<'_>,
     ) -> Result<Vec<i32>, BbpeError> {
         crate::inference_runtime::check_process().map_err(BbpeError::CapacityExceeded)?;
+        // I1：普通裸 ID 短文本直接预分词并执行 BPE，不构造 `(bytes, offset)` 任务数组。
+        // 阈值 5000 与 `execute_ordinary_jobs` 的分流阈值一致；`encode_ordinary_into`
+        // 同样"取消优先于预分词错误"且不交付半截结果。
+        if text.len() < 5000 && !crate::bench_variant::i1_dispatch_legacy() {
+            let mut ids = Vec::new();
+            self.encode_ordinary_into(text, &mut ids, cancel)?;
+            return Ok(ids);
+        }
+        // I7(B)：长文本按安全切点分段，各段并行"预分词 + BPE"，避免主线程串行预分词
+        // 成为并行扩展上限（§19.1）。§20.4 修正后的边界：
+        //   * 只对实际 `DEFAULT_PATTERN` 分段（其它 pattern 的空白语义未证明，走 A）；
+        //   * 进入 `pool_cache` 的预算入口，显式线程数与默认池都受预算约束；
+        //   * 在池内按**实际容量**决定段数（先过预算，再分段，避免溢出）；
+        //   * 收拢后、交付前检查取消，取消优先于预分词错误；
+        //   * 任一段出现预分词错误时回退整串路径，返回与串行完全一致的全局错误位置。
+        if cancelled(cancel) {
+            return Err(cancel_error(cancel));
+        }
+        if text.len() >= 5000
+            && num_threads != Some(1)
+            && !crate::bench_variant::i7_parallel_pretok_legacy()
+            && self.pre_tokenizer.pattern() == crate::pre_tokenizer::DEFAULT_PATTERN
+        {
+            let encode = || self.i7_encode_segmented(text, cancel);
+            let result = match num_threads {
+                Some(n) if n > 0 => crate::pool_cache::with_pool(n, encode),
+                _ => crate::pool_cache::with_default_pool(encode),
+            };
+            if cancelled(cancel) {
+                return Err(cancel_error(cancel));
+            }
+            if let Some(ids) = result.map_err(BbpeError::CapacityExceeded)?? {
+                return Ok(ids);
+            }
+        }
         let mut chunks = Vec::new();
         self.pre_tokenizer
             .tokenize_with_checked_cancel(text, cancel, |bytes, offset| {
@@ -2038,18 +2361,62 @@ impl BBPETokenizer {
         // 常规路径：先查 chunk 缓存（仅裸 ID 路径），未命中再借用工作区合并
         let use_memo = track.is_none() && bytes_chunk.len() <= MEMO_MAX_CHUNK;
         if use_memo {
+            let diag = memo_diag_enabled();
+            let legacy = crate::bench_variant::i4_eviction_legacy();
             let mut hit = false;
             CHUNK_MEMO.with(|cell| {
-                let memo = cell.borrow();
+                let mut memo = cell.borrow_mut();
                 if memo.owner == self.memo_owner {
-                    if let Some(ids) = memo.map.get(bytes_chunk) {
-                        final_ids.extend_from_slice(ids);
-                        hit = true;
+                    if legacy {
+                        if let Some(ids) = memo.map.get(bytes_chunk) {
+                            final_ids.extend_from_slice(ids);
+                            hit = true;
+                        }
+                    } else {
+                        // I4(B)：先查 young，再查 old；young 命中则晋升
+                        if crate::bench_variant::i4_eviction_c() {
+                            if let Some((ids, n)) = memo.young_c.get_mut(bytes_chunk) {
+                                let ids: &[i32] = ids;
+                                final_ids.extend_from_slice(ids);
+                                hit = true;
+                                *n = (*n).saturating_add(1);
+                                if *n >= 2 && !memo.old.contains_key(bytes_chunk) {
+                                    let (ids, _) = memo.young_c.remove(bytes_chunk).unwrap();
+                                    let kb = memo_entry_bytes(bytes_chunk, &ids);
+                                    memo.young_bytes = memo.young_bytes.saturating_sub(kb);
+                                    memo.old.insert(bytes_chunk.into(), ids);
+                                    memo.old_bytes += kb;
+                                }
+                            } else if let Some(ids) = memo.old.get(bytes_chunk) {
+                                final_ids.extend_from_slice(ids);
+                                hit = true;
+                            }
+                        } else if let Some(ids) = memo.young.remove(bytes_chunk) {
+                            final_ids.extend_from_slice(&ids);
+                            hit = true;
+                            let kb = memo_entry_bytes(bytes_chunk, &ids);
+                            memo.young_bytes = memo.young_bytes.saturating_sub(kb);
+                            if memo.old.contains_key(bytes_chunk) {
+                                // 已在 old：直接丢弃 young 副本
+                            } else {
+                                memo.old.insert(bytes_chunk.into(), ids);
+                                memo.old_bytes += kb;
+                            }
+                        } else if let Some(ids) = memo.old.get(bytes_chunk) {
+                            final_ids.extend_from_slice(ids);
+                            hit = true;
+                        }
+                    }
+                    if hit && diag {
+                        MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             });
             if hit {
                 return;
+            }
+            if diag {
+                MEMO_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
 
@@ -2073,16 +2440,110 @@ impl BBPETokenizer {
         }
 
         if use_memo {
+            let diag = memo_diag_enabled();
+            let legacy = crate::bench_variant::i4_eviction_legacy();
+            let ids: Box<[i32]> = final_ids[start..].into();
             CHUNK_MEMO.with(|cell| {
                 let mut memo = cell.borrow_mut();
                 if memo.owner != self.memo_owner {
                     // 换了模型：旧缓存作废，避免把别的词表结果当命中
+                    if diag
+                        && !(memo.map.is_empty() && memo.young.is_empty() && memo.old.is_empty())
+                    {
+                        MEMO_OWNER_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MEMO_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
                     memo.map.clear();
+                    memo.young.clear();
+                    memo.old.clear();
+                    memo.young_bytes = 0;
+                    memo.old_bytes = 0;
                     memo.owner = self.memo_owner;
                 }
-                if memo.map.len() < MEMO_CAP {
-                    memo.map
-                        .insert(bytes_chunk.into(), final_ids[start..].into());
+                let kb = memo_entry_bytes(bytes_chunk, &ids);
+                if legacy {
+                    if memo.map.len() < MEMO_CAP {
+                        memo.map.insert(bytes_chunk.into(), ids);
+                        if diag {
+                            MEMO_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            MEMO_BYTES.fetch_add(kb as i64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else if diag {
+                        MEMO_DROPS_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return;
+                }
+                // I4(B)：新条目进 young；young 超过半预算则整代清空。
+                // 清空时用实际字节记账，被淘汰的条目不再占预算。
+                let budget = memo.budget();
+                // young 半预算、old 一倍预算：实测 young 放大到一倍预算并不减少重复插入
+                // （插入量是淘汰策略的固有成本，与 young 大小无关），且吞吐更差。
+                let young_cap = budget / 2;
+                if memo.young_bytes + kb > young_cap {
+                    if diag {
+                        MEMO_DROPS_FULL.fetch_add(
+                            memo.young.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        MEMO_BYTES.fetch_sub(
+                            memo.young_bytes as i64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    memo.young.clear();
+                    memo.young_bytes = 0;
+                }
+                // 已在 old 的不再进 young（命中路径会处理）
+                if crate::bench_variant::i4_eviction_c() {
+                    if memo.young_bytes + kb > young_cap {
+                        let mut rng = memo.rng;
+                        // 随机逐条淘汰：只淘汰到腾出空间为止，不整代清空。
+                        // FxHashMap 迭代顺序稳定，用随机偏移取一个 key 再 remove。
+                        while memo.young_bytes + kb > young_cap && !memo.young_c.is_empty() {
+                            rng = rng
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let pick = (rng >> 33) as usize % memo.young_c.len();
+                            let key: Box<[u8]> = memo.young_c.keys().nth(pick).unwrap().clone();
+                            if let Some((v, _)) = memo.young_c.remove(&key) {
+                                memo.young_bytes =
+                                    memo.young_bytes.saturating_sub(memo_entry_bytes(&key, &v));
+                                if diag {
+                                    MEMO_DROPS_FULL
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        memo.rng = rng;
+                    }
+                    if !memo.old.contains_key(bytes_chunk) {
+                        memo.young_c.insert(bytes_chunk.into(), (ids, 0));
+                        memo.young_bytes += kb;
+                        if diag {
+                            MEMO_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            MEMO_BYTES.fetch_add(kb as i64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    return;
+                }
+                if !memo.old.contains_key(bytes_chunk) {
+                    memo.young.insert(bytes_chunk.into(), ids);
+                    memo.young_bytes += kb;
+                    if diag {
+                        MEMO_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MEMO_BYTES.fetch_add(kb as i64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                // old 超过预算则整代清空（热条目会在下一次 young 命中时重新晋升）
+                if memo.old_bytes > budget {
+                    if diag {
+                        MEMO_DROPS_FULL
+                            .fetch_add(memo.old.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        MEMO_BYTES
+                            .fetch_sub(memo.old_bytes as i64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    memo.old.clear();
+                    memo.old_bytes = 0;
                 }
             });
         }
@@ -2106,18 +2567,31 @@ impl BBPETokenizer {
             prev,
             next,
             deleted,
-            offsets,
             heap,
+            legacy_offsets,
         } = scratch;
+        let use_legacy_offsets = crate::bench_variant::i3a_offsets_legacy();
+        let mut legacy_offsets = if use_legacy_offsets {
+            Some(legacy_offsets)
+        } else {
+            None
+        };
 
         ids.clear();
         ids.extend(bytes_chunk.iter().map(|&b| b as i32));
         let len = ids.len();
 
-        // 偏移表仅在需要追踪时构建 ⟹ 裸 ID 路径零额外开销
-        offsets.clear();
-        if track.is_some() {
-            offsets.extend((0..len).map(|i| (global_offset + i, global_offset + i + 1)));
+        // I3a：不再维护逐字节偏移数组。由归纳法：初始节点 i 覆盖 [i, i+1)；
+        // 合并只保留左节点并令 next[left] = next[right]，故合并后左节点恰好覆盖
+        // [left, next[left])。因此输出时第 i 个存活节点覆盖 [i, next[i])，末节点
+        // next == len。加上 global_offset 即得绝对偏移，无需另存 start。
+        // 64 位下省掉完整路径每个输入字节对应的两个 usize 临时槽。
+        // A 变体恢复旧的逐字节偏移数组以供单变量 A/B。
+        if let Some(off) = legacy_offsets.as_mut() {
+            off.clear();
+            if track.is_some() {
+                off.extend((0..len).map(|i| (global_offset + i, global_offset + i + 1)));
+            }
         }
 
         prev.clear();
@@ -2128,7 +2602,17 @@ impl BBPETokenizer {
         deleted.resize(len, false);
         heap.clear();
 
+        // P0-3：初始候选扫描按处理量补检。此前的检查点只在 pop 循环内，而
+        // "超长且无候选"的 chunk 根本不进 pop 循环，整段初始化不可中断。
+        let mut init_since_check: usize = 0;
         for i in 0..len - 1 {
+            init_since_check += 1;
+            if init_since_check >= CANCEL_CHECK_SCAN {
+                init_since_check = 0;
+                if cancelled(cancel) {
+                    return;
+                }
+            }
             if let Some(rank) = self.state.merge_lookup(ids[i], ids[i + 1]) {
                 heap.push(MergeItem {
                     rank,
@@ -2165,11 +2649,13 @@ impl BBPETokenizer {
 
             ids[left_idx] = item.rank;
             deleted[right_idx] = true;
-            // 偏移继承必须作用在**本 chunk 的局部偏移表**上：此时 final_offsets
-            // 尚未写入本 chunk 的任何条目（收集在循环结束后统一 push），若写
-            // final_offsets 则会索引到上一个 chunk 的残留数据甚至越界 panic。
-            if track.is_some() {
-                offsets[left_idx].1 = offsets[right_idx].1;
+            // I3a：偏移不再需要显式继承 —— 下面的 next[left_idx] = next[right_idx]
+            // 本身就让 left 的覆盖区间延伸到 right 的结束位置。
+            // A 变体：显式继承旧偏移表的结束位置。
+            if let Some(off) = legacy_offsets.as_mut() {
+                if track.is_some() {
+                    off[left_idx].1 = off[right_idx].1;
+                }
             }
 
             let new_right_idx = next[right_idx];
@@ -2208,14 +2694,31 @@ impl BBPETokenizer {
             }
         }
 
+        // P0-3：输出扫描同样按处理量补检（完整路径每个 token 还要克隆字符串）。
+        // 返回时 final_ids 只包含已完整写出的 token；外层 `bpe_merge_core` 见到
+        // 取消位会 truncate 到本 chunk 起点，不会交付半截结果。
+        let mut out_since_check: usize = 0;
         let mut curr = 0isize;
         while curr < len as isize {
+            out_since_check += 1;
+            if out_since_check >= CANCEL_CHECK_SCAN {
+                out_since_check = 0;
+                if cancelled(cancel) {
+                    return;
+                }
+            }
             if !deleted[curr as usize] {
                 let id = ids[curr as usize];
                 final_ids.push(id);
                 if let Some((tok, off)) = track.as_mut() {
                     tok.push(self.token_string(id));
-                    off.push(offsets[curr as usize]);
+                    if let Some(lo) = legacy_offsets.as_ref() {
+                        off.push(lo[curr as usize]);
+                    } else {
+                        // I3a：存活节点 curr 覆盖 [curr, next[curr])，加 global_offset。
+                        let start = global_offset + curr as usize;
+                        off.push((start, global_offset + next[curr as usize] as usize));
+                    }
                 }
             }
             curr = next[curr as usize];
@@ -2267,6 +2770,17 @@ impl BBPETokenizer {
 
     // ---------- BPE 核心：极速裸 ID 版本 ----------
     #[inline(always)]
+    /// 基准/诊断入口：暴露预分词器引用（只读，供 `bench_ab` 拆分阶段计时）。
+    pub fn pre_tokenizer_ref(&self) -> &crate::pre_tokenizer::PreTokenizer {
+        &self.pre_tokenizer
+    }
+
+    /// 基准/诊断入口：对单个 chunk 执行裸 ID BPE 并追加到 `out`（无取消检查）。
+    /// 仅供 `bench_ab` 的阶段拆分使用，不是稳定 API。
+    pub fn bpe_core_ordinary_pub(&self, bytes: &[u8], out: &mut Vec<i32>) {
+        self.bpe_core_ordinary(bytes, out, None);
+    }
+
     fn bpe_core_ordinary(
         &self,
         bytes_chunk: &[u8],
@@ -2456,7 +2970,8 @@ impl BBPETokenizer {
     // ==========================================
     // 接口 2 & 3：零开销的多线程批处理 (Rayon 驱动)
     // ==========================================
-    /// 预训练极速裸 ID 批处理：megadata_rs 喂入切片，返回巨型 ID 二维数组
+    /// 兼容用的尽力批量编码（仅普通文本 ID）。出错时报警，仍可能返回部分结果
+    /// 或空批次；新代码请用 [`Self::encode_ordinary_batch_checked`]。
     pub fn encode_ordinary_batch<'a, I>(&self, texts: I) -> Vec<Vec<i32>>
     where
         I: IntoParallelIterator<Item = &'a str>,
@@ -2475,6 +2990,34 @@ impl BBPETokenizer {
                 Vec::new()
             }
         }
+    }
+
+    /// 并行严格编码普通文本，只返回 ID，不识别 special token。
+    ///
+    /// 保持输入顺序，空字符串对应空 ID 序列。只要有一条失败，就丢弃整个批次的
+    /// 结果，返回最先失败的输入下标（从 0 开始）及原错误。预分词错误会标明
+    /// 条内 UTF-8 字节位置；整批无法启动时，不会报告虚假的输入下标。
+    pub fn encode_ordinary_batch_checked(
+        &self,
+        texts: Vec<&str>,
+    ) -> Result<Vec<Vec<i32>>, BatchEncodeError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let results: Vec<_> = crate::pool_cache::with_default_pool(|| {
+            texts
+                .into_par_iter()
+                .map(|text| self.encode_ordinary_checked(text))
+                .collect()
+        })
+        .map_err(|e| BatchEncodeError::Runtime(BbpeError::CapacityExceeded(e)))?;
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                result.map_err(|source| BatchEncodeError::Item { index, source })
+            })
+            .collect()
     }
 
     // ==========================================
@@ -2656,6 +3199,71 @@ mod tests {
             }))
         });
         count
+    }
+
+    #[test]
+    #[cfg(not(feature = "experiment-no-cancel-checks"))]
+    fn i7_cancel_during_scan_segment_and_join() {
+        let token = Arc::new(CancelToken::new());
+        let count = cancel_after_checks(token.clone(), 2);
+        let scan =
+            crate::pre_tokenizer::safe_split_points_cancel(&"x".repeat(200_000), 8, Some(&token));
+        CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(count.get(), 2);
+        assert!(matches!(
+            scan,
+            Err(BbpeError::InferenceCancelled(CancelReason::User))
+        ));
+
+        let tok = cancel_fixture()
+            .with_pattern(crate::pre_tokenizer::DEFAULT_PATTERN)
+            .unwrap();
+        let token = Arc::new(CancelToken::new());
+        let worker_token = token.clone();
+        // 每个 worker 的第 10 次检查都在段内；独立测试池不占用进程缓存。
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .start_handler(move |_| {
+                cancel_after_checks(worker_token.clone(), 10);
+            })
+            .build()
+            .unwrap();
+        let text = "aaaa\nb".repeat(2000);
+        let result = pool.install(|| tok.i7_encode_segmented(&text, Some(&token)));
+        assert!(matches!(
+            result,
+            Err(BbpeError::InferenceCancelled(CancelReason::User))
+        ));
+
+        for limit in [1, 2] {
+            let token = Arc::new(CancelToken::new());
+            let count = cancel_after_checks(token.clone(), limit);
+            let result = BBPETokenizer::join_i7_parts(vec![vec![1], vec![2]], Some(&token));
+            CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+            assert_eq!(count.get(), limit);
+            assert!(matches!(
+                result,
+                Err(BbpeError::InferenceCancelled(CancelReason::User))
+            ));
+        }
+    }
+
+    #[test]
+    fn i7_no_cut_falls_back_to_parallel_jobs() {
+        let tok = cancel_fixture()
+            .with_pattern(crate::pre_tokenizer::DEFAULT_PATTERN)
+            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = "a\n\u{3000}b".repeat(1000);
+            assert!(tok.i7_encode_segmented(&text, None).unwrap().is_none());
+            let text = "a\nb".repeat(2000);
+            let ids = tok.i7_encode_segmented(&text, None).unwrap().unwrap();
+            assert_eq!(ids, tok.encode_ordinary_checked(&text).unwrap());
+        });
     }
 
     #[test]
@@ -2892,8 +3500,11 @@ mod tests {
         }
         #[cfg(not(feature = "experiment-no-cancel-checks"))]
         {
+            // P0-3 后检查点分布在三处：初始化扫描（每 4096 字节）、合并循环
+            // （每 1024 次 pop）、输出扫描。16384 字节的 chunk 初始化阶段恰好
+            // 触发 3 次检查，这里把触发点放到第 5 次，确保落在**合并循环**内。
             let token = Arc::new(CancelToken::new());
-            let count = cancel_after_checks(token.clone(), 2);
+            let count = cancel_after_checks(token.clone(), 5);
             actual.clear();
             tokenizer.bpe_merge_core_inner(
                 &mut scratch,
@@ -2904,7 +3515,7 @@ mod tests {
                 Some(&token),
             );
             CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-            assert_eq!(count.get(), 2);
+            assert_eq!(count.get(), 5);
             assert!(actual.is_empty());
             assert!(
                 scratch.deleted.iter().any(|&deleted| deleted),
@@ -2915,6 +3526,40 @@ mod tests {
                 "不能自然完成所有合并后才报告取消"
             );
         }
+    }
+
+    /// P0-3：初始化扫描自身的检查点。此前的检查点只在合并循环内，"超长且无候选"
+    /// 的 chunk 根本不进 pop 循环，整段初始化不可中断。这里用无 merge 规则的
+    /// 模型 + 预置取消位，验证在第一次合并之前就能退出。
+    #[test]
+    #[cfg(not(feature = "experiment-no-cancel-checks"))]
+    fn inference_cancel_covers_initial_candidate_scan() {
+        let mut tokenizer = cancel_fixture();
+        tokenizer.pre_tokenizer = PreTokenizer::with_max_chunk_bytes("(?s).+", 0).unwrap();
+        let text = "a".repeat(16_384);
+        let token = Arc::new(CancelToken::new());
+        // 第 1 次检查在初始化扫描的第 4096 个字节；此时还没有任何合并发生。
+        let count = cancel_after_checks(token.clone(), 1);
+        let mut scratch = BpeScratch::default();
+        let mut actual = Vec::new();
+        tokenizer.bpe_merge_core_inner(
+            &mut scratch,
+            text.as_bytes(),
+            0,
+            &mut actual,
+            None,
+            Some(&token),
+        );
+        CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(count.get(), 1);
+        assert!(actual.is_empty(), "初始化扫描内取消不得产出任何 token");
+        assert!(
+            !scratch.deleted.iter().any(|&d| d),
+            "取消发生在合并之前，不得有 deleted 标记"
+        );
+        // 同一文本不取消时必须完整产出，证明检查点本身不改变结果。
+        let expected = tokenizer.encode_ordinary_checked(&text).unwrap();
+        assert_eq!(expected.len(), text.len() / 2);
     }
 
     #[test]

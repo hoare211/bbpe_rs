@@ -21,8 +21,9 @@
 // 三条保证由 tests/track_a_test.rs 常驻守护），本文件只做编排与上报。
 
 use super::util::{
-    CliResult, PEAK_MEM_FACTOR, TempFileGuard, available_ram_bytes, commit_staged_outputs,
-    ensure_parent, exceeds_memory_budget, human_bytes, peak_rss_gb, same_path, temp_path,
+    CliResult, PEAK_MEM_FACTOR, TempFileGuard, available_ram_bytes, bytes_to_gib,
+    commit_staged_outputs, ensure_parent, exceeds_memory_budget, human_bytes, peak_rss_bytes,
+    same_path, temp_path, validate_output_paths,
 };
 use crate::reader::{CorpusReader, CorpusStats};
 use crate::sampling::SampleParams;
@@ -37,7 +38,7 @@ struct Args {
     input: String,
     output: String,
     format: String,
-    /// 总词表大小（= 256 + merges 数），与其它工具同口径
+    /// 普通词表大小（= 256 + merges 数），与其它工具同口径
     vocab: usize,
     min_frequency: u32,
     sample_rate: Option<f64>,
@@ -47,7 +48,8 @@ struct Args {
     heldout_out: Option<String>,
     /// 保留采样语料（默认写临时文件并在结束后删除）
     sample_out: Option<String>,
-    max_bytes: u64,
+    max_bytes: Option<u64>,
+    json: bool,
     /// 自定义预分词正则（默认用 DEFAULT_PATTERN）。用于"同正则对照"实验：
     /// 传入 GPT-2 的 pattern 即可与 HuggingFace tokenizers 做逐条对齐比较。
     pattern: Option<String>,
@@ -67,7 +69,8 @@ impl Default for Args {
             heldout_seed: 43,
             heldout_out: None,
             sample_out: None,
-            max_bytes: u64::MAX,
+            max_bytes: None,
+            json: false,
             pattern: None,
         }
     }
@@ -104,7 +107,10 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             // 旧名兼容：v7 时代的 --sampling-rate 只写 meta、不真采样，是历史坑；
             // 现在同名参数会**真的采样**，出身信息因而才是事实（不再是人工转录）。
             "--sampling-rate" => {
-                eprintln!("⚠️  --sampling-rate 已更名为 --sample-rate（且现在会真的采样）");
+                super::util::stderrln!(
+                    "⚠️  --sampling-rate 已更名为 --sample-rate（且现在会真的采样）"
+                )
+                .map_err(|e| e.to_string())?;
                 a.sample_rate = Some(
                     v("--sampling-rate")?
                         .parse()
@@ -112,7 +118,8 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 )
             }
             "--sampling-seed" => {
-                eprintln!("⚠️  --sampling-seed 已更名为 --sample-seed");
+                super::util::stderrln!("⚠️  --sampling-seed 已更名为 --sample-seed")
+                    .map_err(|e| e.to_string())?;
                 a.sample_seed = v("--sampling-seed")?
                     .parse()
                     .map_err(|e| format!("--sampling-seed: {e}"))?
@@ -130,10 +137,13 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             "--heldout-out" => a.heldout_out = Some(v("--heldout-out")?),
             "--sample-out" => a.sample_out = Some(v("--sample-out")?),
             "--max-bytes" => {
-                a.max_bytes = v("--max-bytes")?
-                    .parse()
-                    .map_err(|e| format!("--max-bytes: {e}"))?
+                a.max_bytes = Some(
+                    v("--max-bytes")?
+                        .parse()
+                        .map_err(|e| format!("--max-bytes: {e}"))?,
+                )
             }
+            "--json" => a.json = true,
             other => return Err(format!("未知参数: {other}")),
         }
     }
@@ -141,18 +151,33 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         return Err("必须提供 --input".into());
     }
     if a.vocab <= 256 {
-        return Err("--vocab 是总词表大小（256 基础字节 + merges 数），必须 > 256".into());
+        return Err("--vocab 是普通词表大小（256 基础字节 + merges 数），必须 > 256".into());
     }
     if let Some(r) = a.sample_rate {
-        if !(0.0..=1.0).contains(&r) {
-            return Err(format!("--sample-rate 必须在 [0,1]，实际 {r}"));
+        if !(r > 0.0 && r <= 1.0) {
+            return Err(format!("--sample-rate 必须在 (0,1]，实际 {r}"));
         }
     }
-    if !(0.0..=1.0).contains(&a.heldout_rate) {
+    if !(0.0..1.0).contains(&a.heldout_rate) {
         return Err(format!(
-            "--heldout-rate 必须在 [0,1]，实际 {}",
+            "--heldout-rate 必须在 [0,1)，实际 {}（1 会耗尽全部行，无法保留训练集）",
             a.heldout_rate
         ));
+    }
+    if a.pattern.as_deref().is_some_and(str::is_empty) {
+        return Err("--pattern 不能为空".into());
+    }
+    if !matches!(a.format.as_str(), "jsonl" | "text") {
+        return Err(format!("未知 --format: {}（支持 jsonl | text）", a.format));
+    }
+    if a.max_bytes == Some(0) {
+        return Err(
+            "--max-bytes 必须 > 0；0 会产生空训练语料（独立 sample 命令可用 0 表示不读取）".into(),
+        );
+    }
+    let sampling_requested = a.sample_rate.is_some() || a.heldout_rate > 0.0;
+    if !sampling_requested && (a.sample_out.is_some() || a.max_bytes.is_some()) {
+        return Err("--sample-out/--max-bytes 只有启用采样时有效；请提供 --sample-rate 1（或正 --heldout-rate）".into());
     }
     if a.heldout_rate > 0.0 && a.heldout_out.is_none() {
         return Err(
@@ -165,69 +190,58 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 .into(),
         );
     }
-    // R4-22：输入/输出别名防护。采样边读边写同一文件会让输出污染输入、
-    // 输入被自身截断（File::create 先截断为 0）；--sample-out/--heldout-out
-    // 与 --input 别名时同理。与 cli/sample.rs 同口径。
-    //
-    // R04（2026-11-20 评审）：原矩阵漏了 `input/output` 与 `heldout_out/output`
-    // 两条。实测评测：`bbpe train --input corpus --output corpus` 退出 0，原始语料
-    // 被模型 JSON 原地替换；held-out 与模型同路径时先生成 held-out 再被模型覆盖。
-    // 现在四个输出/输入按**完整矩阵**两两比较，同一路径（含硬链接）一律拒绝。
-    if same_path(&a.input, &a.output) {
-        return Err(format!(
-            "--input 与 --output 指向同一个文件（{}）：模型文件会覆盖原始语料，拒绝执行",
-            a.input
-        ));
+    let mut outputs = vec![("--output", a.output.as_str())];
+    if let Some(path) = a.sample_out.as_deref() {
+        outputs.push(("--sample-out", path));
     }
-    if let Some(s) = &a.sample_out {
-        if same_path(&a.input, s) {
+    if let Some(path) = a.heldout_out.as_deref() {
+        outputs.push(("--heldout-out", path));
+    }
+    for &(flag, path) in &outputs {
+        if same_path(&a.input, path) {
             return Err(format!(
-                "--input 与 --sample-out 指向同一个文件（{}）：采样输出会覆盖原始语料",
+                "--input {:?} 与 {flag} {path:?} 指向同一个文件：拒绝覆盖原始语料",
                 a.input
             ));
         }
-        if same_path(s, &a.output) {
-            return Err(format!(
-                "--sample-out 与 --output 指向同一个文件（{s}）：采样语料与模型文件不能共路径"
-            ));
-        }
     }
-    if let Some(h) = &a.heldout_out {
-        if same_path(&a.input, h) {
-            return Err(format!(
-                "--input 与 --heldout-out 指向同一个文件（{}）：held-out 输出会覆盖原始语料",
-                a.input
-            ));
-        }
-        // R04：held-out 与模型同路径时，held-out 先写、模型后写并覆盖它，
-        // 用户拿到的"held-out 集"实际是模型 JSON。
-        if same_path(h, &a.output) {
-            return Err(format!(
-                "--heldout-out 与 --output 指向同一个文件（{h}）：held-out 语料会被模型文件覆盖"
-            ));
-        }
-        if let Some(s) = &a.sample_out {
-            if same_path(h, s) {
-                return Err(format!(
-                    "--heldout-out 与 --sample-out 指向同一个文件（{h}）：两者内容不同，共路径会互相覆盖"
-                ));
-            }
-        }
-    }
+    validate_output_paths(&outputs)?;
     Ok(a)
 }
 
 pub fn run(args: Vec<String>) -> CliResult {
+    if super::util::check_args("train", &args)? {
+        return Ok(());
+    }
     super::util::init_tracing_once();
     let a = parse(args)?;
+    let mut config = TrainerConfig::new(a.vocab);
+    config.min_frequency = a.min_frequency;
+    if let Some(pat) = &a.pattern {
+        // 在任何采样/写入前编译正则；语料中特定的覆盖间隙在训练时报告。
+        config.pre_tokenizer_pattern = pat.clone();
+    }
+
+    let mut trainer =
+        BBPETrainer::new(config, None).map_err(|e| -> Box<dyn std::error::Error> {
+            match e {
+                crate::BbpeError::RegexError(_) => format!("--pattern: {e}").into(),
+                _ => e.into(),
+            }
+        })?;
     ensure_parent(&a.output)?;
+    macro_rules! progress {
+        ($($arg:tt)*) => {
+            super::util::write_text_line(format_args!($($arg)*), a.json)
+        };
+    }
 
     let sampling = a.sample_rate.is_some() || a.heldout_rate > 0.0;
     let rate = a.sample_rate.unwrap_or(1.0);
     let corpus_bytes = std::fs::metadata(&a.input).map(|m| m.len()).unwrap_or(0);
 
-    println!("== bbpe train（统一训练入口） ==");
-    println!(
+    progress!("== bbpe train（统一训练入口） ==")?;
+    progress!(
         "  语料: {} [{}] | {}{}",
         a.input,
         a.format,
@@ -237,13 +251,13 @@ pub fn run(args: Vec<String>) -> CliResult {
         } else {
             " | 全量精确训练（不采样）".to_string()
         }
-    );
-    println!(
-        "  目标总词表 {}（= 256 基础 + {} merges）| min_frequency {}",
+    )?;
+    progress!(
+        "  目标普通词表 {}（= 256 基础 + {} merges）| min_frequency {}",
         a.vocab,
         a.vocab - 256,
         a.min_frequency
-    );
+    )?;
 
     // R6-1：SIGINT 令牌提前到采样之前 —— 采样预读同样是分钟级的长任务，
     // 必须能在这一阶段就停下（sample_lines_cancel 每 4096 行检查一次）。
@@ -313,7 +327,7 @@ pub fn run(args: Vec<String>) -> CliResult {
                 seed: a.sample_seed,
                 heldout_rate: a.heldout_rate,
                 heldout_seed: a.heldout_seed,
-                max_bytes: a.max_bytes,
+                max_bytes: a.max_bytes.unwrap_or(u64::MAX),
             },
             Some(cancel.as_ref()),
         )
@@ -334,27 +348,27 @@ pub fn run(args: Vec<String>) -> CliResult {
         }
         drop(held_w);
 
-        println!(
+        progress!(
             "  采样: 总 {} 行 ⟹ 训练 {} 行（{}，实际率 {:.2}%，seed={}）",
             s.total_lines,
             s.train_lines,
             human_bytes(s.train_bytes),
             s.train_bytes as f64 / s.total_bytes.max(1) as f64 * 100.0,
             a.sample_seed
-        );
+        )?;
         if let Some(p) = &a.heldout_out {
-            println!(
+            progress!(
                 "  held-out: {} | {} 行（{}，与训练集互斥，seed={}）",
                 p,
                 s.held_lines,
                 human_bytes(s.held_bytes),
                 a.heldout_seed
-            );
+            )?;
         } else {
-            println!("  held-out: 未启用（--heldout-rate = 0）");
+            progress!("  held-out: 未启用（--heldout-rate = 0）")?;
         }
         if is_temp {
-            println!("  采样语料: 临时文件（训练结束后自动删除；加 --sample-out 可保留）");
+            progress!("  采样语料: 临时文件（训练结束后自动删除；加 --sample-out 可保留）")?;
         }
         train_read_path.to_string_lossy().to_string()
     } else {
@@ -366,9 +380,16 @@ pub fn run(args: Vec<String>) -> CliResult {
     //   ① 采样阶段取消/失败：目标文件逐字节不变（暂存文件被清理）；
     //   ② 采样成功后的训练失败/取消：已提交的完整样本保留 —— 用户显式要求
     //      保留的采样语料是采样阶段的产物，不应因后续阶段失败而丢失。
-    if sampling {
-        commit_staged_outputs(&mut staged_outputs)?;
-    }
+    let committed_paths = staged_outputs
+        .iter()
+        .map(|(target, _)| target.display().to_string())
+        .collect::<Vec<_>>();
+    commit_staged_outputs(&mut staged_outputs)?;
+    let committed = if committed_paths.is_empty() {
+        String::new()
+    } else {
+        format!("；已提交并保留采样输出: {}", committed_paths.join(", "))
+    };
 
     // 守卫已在文件创建时绑定（见阶段 1 内），这里只需确认它活到函数结束。
 
@@ -396,7 +417,7 @@ pub fn run(args: Vec<String>) -> CliResult {
              原始输入文件**未做任何改动**；建议加降采样重跑（其余参数不变）：\n\
                bbpe train --input {} --vocab {} \\\n\
                    --sample-rate {:.3} --sample-seed {} --heldout-rate 0.005 \\\n\
-                   --heldout-out heldout.jsonl",
+                   --heldout-out heldout.jsonl{committed}",
             human_bytes(train_bytes),
             human_bytes(estimate as u64),
             human_bytes(avail),
@@ -420,16 +441,7 @@ pub fn run(args: Vec<String>) -> CliResult {
         other => return Err(format!("未知 --format: {other}（支持 jsonl | text）").into()),
     };
 
-    let mut config = TrainerConfig::new(a.vocab);
-    config.min_frequency = a.min_frequency;
-    if let Some(pat) = &a.pattern {
-        // 只改正则，不做其它语义变更；pattern 会在 trainer 构造时被校验
-        // （空 pattern / 未覆盖间隙会被拒绝），校验失败即报错退出。
-        config.pre_tokenizer_pattern = pat.clone();
-    }
-
     let t0 = Instant::now();
-    let mut trainer = BBPETrainer::new(config, None)?;
     let stats = Arc::new(CorpusStats::default());
     // R6-1：SIGINT 变成取消令牌后，Err(Cancelled) 会正常展开调用栈，
     // _sample_guard 的 Drop 得以清理临时采样文件；原始语料始终不改动。
@@ -439,11 +451,12 @@ pub fn run(args: Vec<String>) -> CliResult {
         Err(crate::error::BbpeError::Cancelled { merges_done, .. }) => {
             return Err(format!(
                 "训练已被 Ctrl+C 取消（已完成 {merges_done} 次合并）；\
-                 临时采样文件已清理，原始语料未做任何改动"
+                 临时采样文件已清理，原始语料未做任何改动{committed}"
             )
             .into());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) if committed.is_empty() => return Err(e.into()),
+        Err(e) => return Err(format!("训练失败：{e}{committed}").into()),
     }
 
     // 出身信息（G1）：采样参数**由程序据实写入**，不再依赖人工转录。
@@ -461,108 +474,76 @@ pub fn run(args: Vec<String>) -> CliResult {
             heldout_seed: a.heldout_seed,
         });
     }
-    trainer.save(&a.output)?;
+    trainer
+        .save(&a.output)
+        .map_err(|e| format!("保存模型失败：{e}{committed}"))?;
     let secs = t0.elapsed().as_secs_f64();
 
-    // 输入侧静默行为必须可见（规范 §6.6 / ADR-5：行为不变，但上报）
     let (total_lines, total_bytes, skipped_lines, replacement_chars) = stats.snapshot();
-    println!(
-        "  训练语料: {} 行 | {} | skipped_lines {} | replacement_chars {}",
-        total_lines,
-        human_bytes(total_bytes),
-        skipped_lines,
-        replacement_chars
-    );
-    if skipped_lines > 0 {
-        println!(
-            "  ⚠️  {} 行被静默跳过（JSONL 坏行 / 缺字段），占比 {:.4}%",
-            skipped_lines,
-            skipped_lines as f64 / total_lines.max(1) as f64 * 100.0
-        );
-    }
-    if replacement_chars > 0 {
-        println!(
-            "  ⚠️  {} 个非法字节被替换为 U+FFFD（语料非 UTF-8）",
-            replacement_chars
-        );
-    }
-
-    // 回读模型：既校验 save/load 往返，也拿到真实 merges 数
-    let state = BpeState::load(&a.output)?;
-    let actual_merges = state.merges.len();
+    // 回读模型：校验 save/load 往返并读取最终规模与停止原因。
+    let state = BpeState::load(&a.output)
+        .map_err(|e| format!("重新加载已保存模型 {:?} 失败：{e}{committed}", a.output))?;
+    let actual_merges = state.actual_merges();
     let target_merges = a.vocab - 256;
-
-    println!();
-    println!("  耗时 {:.1}s | 峰值内存 {:.2} GB", secs, peak_rss_gb());
-    println!(
-        "  词表 {} 项（= 256 基础 + {} merges）",
-        state.vocab.len(),
-        actual_merges
-    );
-    println!();
-    println!("== 推论 7 判据（vocab_size 是否先到） ==");
-    // B2：判据必须读**真值**，不能反推。
-    //
-    // 旧实现用 `actual_merges >= target_merges` 反推终止原因，而"提前终止"在
-    // M2 把 `no_more_pairs` 从 `min_frequency_terminated` 里拆出来之后已有
-    // **三种**成因，反推只能得到其中一种。实测（300 行小语料 / --vocab 300）：
-    // 模型自述 `end_reason=no_more_pairs`，CLI 却打印"min_frequency=2 才是终止
-    // 原因"，并给出**方向错误**的处置建议（让下调 K 或增大样本 —— 而真实原因
-    // 与 m 无关，下调 m / K 都无济于事，需要更丰富多样的语料）。
-    // 这与 A3 是同一类问题：修了一处、漏了兄弟，且两处都在描述同一件事。
     let end_reason = state
         .meta
         .as_ref()
         .and_then(|m| m.train.as_ref())
         .map(|t| t.end_reason.as_str());
+    let rss = peak_rss_bytes();
+
+    if a.json {
+        let value = serde_json::json!({
+            "output": a.output,
+            "target_vocab_size": a.vocab,
+            "ordinary_vocab_size": state.ordinary_vocab_size(),
+            "vocab_size": state.vocab_size(),
+            "special_token_count": state.special_token_count(),
+            "actual_merges": actual_merges,
+            "id_span": state.id_span(),
+            "end_reason": end_reason,
+            "elapsed_seconds": secs,
+            "peak_rss_bytes": rss,
+            "corpus": state.meta.as_ref().and_then(|m| m.corpus.as_ref()),
+            "sampling": state.meta.as_ref().and_then(|m| m.sampling.as_ref()),
+            "sample_out": a.sample_out,
+            "heldout_out": a.heldout_out,
+        });
+        super::util::write_json(&value)?;
+    }
+    progress!(
+        "  训练语料: {total_lines} 行 | {} | skipped_lines {skipped_lines} | replacement_chars {replacement_chars}",
+        human_bytes(total_bytes)
+    )?;
+    progress!(
+        "  实际普通词表 {}（含 {actual_merges} merges），目标 {}（{target_merges} merges）",
+        256 + actual_merges,
+        a.vocab
+    )?;
     match end_reason {
-        Some("vocab_size_reached") => {
-            println!(
-                "  ✅ 成立：实际 merges {} ≥ 目标 {} ⟹ vocab_size 是终止原因，\
-                 第 K 次合并时仍有 pair 频次 ≥ min_frequency={}",
-                actual_merges, target_merges, a.min_frequency
-            );
-            println!("     仅确认本次阈值达到目标；不同 min_frequency 的模型是否一致须独立验证。");
-        }
-        Some("min_frequency_terminated") => {
-            println!(
-                "  ⚠️  失效：实际 merges {} < 目标 {} ⟹ min_frequency={} 才是终止原因",
-                actual_merges, target_merges, a.min_frequency
-            );
-            println!(
-                "     ⟹ 该语料规模不足以支撑总词表 {}；m 的选择开始影响输出，需下调 K 或增大样本。",
-                a.vocab
-            );
-        }
-        Some("no_more_pairs") => {
-            println!(
-                "  ⚠️  失效：实际 merges {} < 目标 {} ⟹ 语料的可合并空间已耗尽（no_more_pairs）",
-                actual_merges, target_merges
-            );
-            println!(
-                "     ⟹ 与 min_frequency={} **无关**：下调 m 或 K 都不会增加 merges，\
-                 需要更丰富 / 更多样的语料 —— 当前语料的 pair 多样性已用完。",
-                a.min_frequency
-            );
-        }
+        Some("vocab_size_reached") => progress!(
+            "  停止原因：已达目标词表（vocab_size_reached）；如需更多合并，请提高 --vocab。"
+        )?,
+        Some("min_frequency_terminated") => progress!(
+            "  停止原因：最优 pair 低于 min_frequency={}（min_frequency_terminated）；可降低阈值或增加样本。",
+            a.min_frequency
+        )?,
+        Some("no_more_pairs") => progress!(
+            "  停止原因：语料已无可合并 pair（no_more_pairs）；需要更多样的语料，降低阈值无效。"
+        )?,
         other => {
-            println!(
-                "  ⚠️  模型未记录可识别的终止原因（{:?}）；按 merges 数反推：实际 {} / 目标 {}",
-                other, actual_merges, target_merges
-            );
-            println!("     ⟹ 请用 `bbpe inspect <model>` 复核 meta.train 段后人工判读。");
+            progress!("  未记录可识别的停止原因（{other:?}）；请用 bbpe inspect 检查 meta.train。")?
         }
     }
-    println!();
-    println!("  模型已保存: {}", a.output);
-
+    progress!("  耗时 {secs:.1}s | 峰值 RSS {:.2} GiB", bytes_to_gib(rss))?;
+    progress!("  模型已保存: {}", a.output)?;
     if let Some(p) = &a.heldout_out {
-        println!();
-        println!("  下一步（用 held-out 选 K，单位与 --vocab 一致，都是总词表）：");
-        println!(
-            "    bbpe sweep --model {} --held-out {} --vocabs 8448,16640,33024,65792,100256",
-            a.output, p
-        );
+        progress!(
+            "  下一步: bbpe sweep --model {} --held-out {} --format {} --vocabs 8448,16640,33024,65792,100256",
+            a.output,
+            p,
+            a.format
+        )?;
     }
 
     // n2：临时采样语料的清理交给 _sample_guard（作用域结束时自动执行）

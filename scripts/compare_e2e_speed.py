@@ -29,7 +29,7 @@ def main():
     JSONL_PATH = "data/pretrain_t2t_mini.jsonl"
     VOCAB_SIZE = 1000
     os.makedirs("output", exist_ok=True)
-
+    
     if not os.path.exists(JSONL_PATH):
         logger.error(f"请确保存在数据文件: {JSONL_PATH}")
         return
@@ -44,7 +44,7 @@ def main():
     logger.info("\n>>> 启动 [纯 Python] 流水线 (多进程 MapReduce + JSON解析)...")
     py_reader = PyJsonlReader(JSONL_PATH, text_key="text")
     py_trainer = PyTrainer(num_shards=4, use_hf_mapping=False)
-
+    
     start_time = time.time()
     py_trainer.train(py_reader, vocab_size=VOCAB_SIZE)
     py_trainer.save("output/py_e2e_model")
@@ -57,11 +57,11 @@ def main():
     # ==========================================
     logger.info("\n>>> 启动 [Rust PyO3] 流水线 (避开 GIL + 底层流式读取)...")
     bbpe_rs.init_rust_logger() # 开启 Rust 的底层日志
-
+    
     # 使用刚用 Rust 写的跨语言封装
     rs_reader = bbpe_rs.JsonlFileReader(JSONL_PATH, text_key="text")
     rs_trainer = bbpe_rs.BBPETrainer()
-
+    
     start_time = time.time()
     rs_trainer.train(rs_reader, vocab_size=VOCAB_SIZE, num_shards=4)
     rs_trainer.save("output/rs_e2e_model.json")
@@ -79,7 +79,7 @@ def main():
     import json
     with open("output/py_e2e_model/merges.json") as f: py_merges = json.load(f)
     with open("output/rs_e2e_model.json") as f: rs_merges = json.load(f)["merges"]
-
+    
     assert py_merges == rs_merges, "天哪，字典对不上了！(如果有错请检查环境)"
     logger.success("✅ 逻辑一致性：两边的算法学出来的 Merge 规则完全一致 (字典校验通过)！")
 

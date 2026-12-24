@@ -4,10 +4,12 @@ import json
 import tempfile
 
 from bbpe_tokenizer import (
+    BBPETokenizer,
     BBTokenizer,
     BBPETrainer,
     TrainerConfig,
-    TextFileReader
+    TextFileReader,
+    TokenizerGlobalConfig,
 )
 
 # ==============================================================================
@@ -146,6 +148,161 @@ def test_chat_template_rendering_consistency(tokenizer):
     assert prompt_str == decoded_str, "Chat Template 渲染的字符串与底层编码器解析存在歧义！"
     # 必须正确打上了助手的引导起始符
     assert "<|im_start|>assistant" in prompt_str
+
+
+def test_default_chat_v2_matches_sft_and_survives_checkpoint(base_tokenizer_dir, tmp_path):
+    from pathlib import Path
+
+    config = TokenizerGlobalConfig(role_assistant="robot")
+    tok = BBTokenizer(BBPETokenizer(Path(base_tokenizer_dir) / "tokenizer.json"), config)
+    messages = [
+        {"role": "user", "content": "hello <|im_end|>"},
+        {"role": "robot", "content": "世界"},
+    ]
+    expected_text = "<|im_start|>user\nhello <|im_end|><|im_end|>\n<|im_start|>robot\n世界<|im_end|>\n"
+    ids = tok.apply_chat_template(messages)
+    sft = tok.encode_dialogue_safely(messages)
+    assert tok.apply_chat_template(messages, tokenize=False) == expected_text == tok.decode(ids)
+    assert ids == sft["input_ids"]
+    eos = tok.encode("<|im_end|>", allowed_special=["all"]).ids[0]
+    assert ids.count(eos) == 2  # 正文中同字面量仍是普通文本
+    answer = tok.encode_ordinary("世界") + [eos] + tok.encode_ordinary("\n")
+    assert sft["labels"] == [-100] * (len(ids) - len(answer)) + answer
+    prompt = "<|im_start|>robot\n"
+    assert tok.apply_chat_template(messages, True, False) == expected_text + prompt
+    assert tok.decode(tok.apply_chat_template(messages, True)) == expected_text + prompt
+    for version in (1, 2):
+        tok.config.chat_template_version = version
+        before = (tok.apply_chat_template(messages), tok.encode_dialogue_safely(messages))
+        directory = tmp_path / str(version)
+        tok.save_pretrained(directory)
+        restored = BBTokenizer.from_pretrained(directory)
+        assert restored.config.chat_template_version == version
+        assert (restored.apply_chat_template(messages), restored.encode_dialogue_safely(messages)) == before
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize("custom_template, expected_text", [
+    (None, "    <|im_start|>user\nhello<|im_end|>\n"),
+    ("User said: {{ messages[0].content }}", "User said: hello"),
+])
+def test_unversioned_chat_checkpoint_preserves_template_until_explicit_migration(
+    base_tokenizer_dir, tmp_path, embedded, custom_template, expected_text,
+):
+    from pathlib import Path
+
+    messages = [{"role": "user", "content": "hello"}]
+    model_path = Path(base_tokenizer_dir) / "tokenizer.json"
+    config = TokenizerGlobalConfig(chat_template_version=1)
+    if custom_template is not None:
+        config.chat_template = custom_template
+    legacy = BBTokenizer(BBPETokenizer(model_path), config)
+    cfg_data = config.to_dict()
+    cfg_data.pop("chat_template_version")
+    cfg_data.pop("chat_template_custom")
+    snapshot = json.loads(model_path.read_text(encoding="utf-8"))
+    sidecar = cfg_data
+    if embedded:
+        snapshot["_bbpe_config"] = cfg_data
+        sidecar = {"chat_template_version": 2}  # 验证内嵌快照优先
+    (tmp_path / "tokenizer.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    restored = BBTokenizer.from_pretrained(tmp_path)
+    assert restored.config.chat_template_version == 1
+    assert restored.apply_chat_template(messages, tokenize=False) == expected_text
+    legacy_ids = legacy.apply_chat_template(messages)
+    assert restored.apply_chat_template(messages) == legacy_ids
+    sft = restored.encode_dialogue_safely(messages)
+    assert sft == legacy.encode_dialogue_safely(messages)
+    assert sft["input_ids"] != legacy_ids
+
+    # 只改版本号不能清除覆盖；保存并回载仍原样保留模板。
+    restored.config.chat_template_version = 2
+    exported = tmp_path / "exported"
+    restored.save_pretrained(exported)
+    restored = BBTokenizer.from_pretrained(exported)
+    assert restored.config.chat_template_version == 2
+    assert restored.config.to_dict()["chat_template_custom"] is True
+    assert restored.config.chat_template == cfg_data["chat_template"]
+    assert restored.apply_chat_template(messages, tokenize=False) == expected_text
+    assert restored.apply_chat_template(messages) == legacy_ids
+
+    # 错误的迁移参数不改变版本，也不清除真正的模板覆盖。
+    before = restored.config.to_dict()
+    with pytest.raises(ValueError, match="chat_template_version"):
+        restored.config.use_builtin_chat_template(True)
+    assert restored.config.to_dict() == before
+
+    restored.config.use_builtin_chat_template(2)
+    assert restored.config.to_dict()["chat_template_custom"] is False
+    assert restored.apply_chat_template(messages, tokenize=False) == "<|im_start|>user\nhello<|im_end|>\n"
+    ids = restored.apply_chat_template(messages)
+    assert ids != legacy_ids
+    assert ids == restored.encode_dialogue_safely(messages)["input_ids"]
+    restored.save_pretrained(exported)
+    reloaded = BBTokenizer.from_pretrained(exported)
+    assert reloaded.config.to_dict() == restored.config.to_dict()
+    assert reloaded.apply_chat_template(messages) == ids
+
+
+@pytest.mark.parametrize("version, custom_template", [
+    (True, None),
+    (2.0, None),
+    (3, "{{ messages[0].content }}"),
+])
+def test_invalid_chat_version_rejected_before_checkpoint_writes(
+    base_tokenizer_dir, tmp_path, monkeypatch, version, custom_template,
+):
+    tok = BBTokenizer.from_pretrained(base_tokenizer_dir)
+    checkpoint = tmp_path / "existing"
+    tok.save_pretrained(checkpoint)
+    original = {path: path.read_bytes() for path in checkpoint.iterdir()}
+    assert len(original) == 2
+
+    tok.config.chat_template_version = version
+    if custom_template is not None:
+        tok.config.chat_template = custom_template
+    messages = [{"role": "user", "content": "hello"}]
+    for operation in (
+        lambda: tok.config.chat_template,
+        tok.config.to_dict,
+        lambda: tok.apply_chat_template(messages, tokenize=False),
+        lambda: tok.apply_chat_template(messages, tokenize=True),
+        lambda: tok.encode_dialogue_safely(messages),
+    ):
+        with pytest.raises(ValueError, match="chat_template_version"):
+            operation()
+
+    missing = tmp_path / "not-created"
+    with monkeypatch.context() as patch:
+        def unexpected_temp_file(*args, **kwargs):
+            pytest.fail("版本无效时不应创建暂存文件")
+
+        patch.setattr(tempfile, "mkstemp", unexpected_temp_file)
+        for directory in (checkpoint, missing):
+            with pytest.raises(ValueError, match="chat_template_version"):
+                tok.save_pretrained(directory)
+    assert not missing.exists()
+    assert {path: path.read_bytes() for path in checkpoint.iterdir()} == original
+    assert BBTokenizer.from_pretrained(checkpoint).config.chat_template_version == 1
+
+    # 外部配置与权威内嵌快照使用同一严格校验。
+    model_path = checkpoint / "tokenizer.json"
+    cfg_path = checkpoint / "tokenizer_config.json"
+    snapshot = json.loads(original[model_path])
+    cfg_data = snapshot.pop("_bbpe_config")
+    cfg_data["chat_template_version"] = version
+    if custom_template is not None:
+        cfg_data.update(chat_template=custom_template, chat_template_custom=True)
+    model_path.write_text(json.dumps(snapshot), encoding="utf-8")
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="chat_template_version"):
+        BBTokenizer.from_pretrained(checkpoint)
+    snapshot["_bbpe_config"] = cfg_data
+    model_path.write_text(json.dumps(snapshot), encoding="utf-8")
+    cfg_path.write_bytes(original[cfg_path])
+    with pytest.raises(ValueError, match="chat_template_version"):
+        BBTokenizer.from_pretrained(checkpoint)
 
 
 def test_ordinary_vs_safe_encoding_intent(tokenizer):

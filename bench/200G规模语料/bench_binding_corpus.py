@@ -33,6 +33,32 @@ import time
 from pathlib import Path
 
 
+def _memo_diag(tok) -> dict | None:
+    """读取并清零 tokenizer 的 memo 诊断计数（累计值）。
+
+    不能用 hasattr 探测：getter 是读取并清零，hasattr 会先触发一次读取并丢弃。
+    旧绑定没有该 getter 时返回 None。
+    """
+    try:
+        hits, misses, inserts, drops_full, owner_resets, approx_bytes = tok.memo_stats
+    except AttributeError:
+        return None
+    except Exception as e:  # 诊断失败不应打断基准
+        return {"error": str(e)}
+    lookups = hits + misses
+    return {
+        "hits": hits,
+        "misses": misses,
+        "lookups": lookups,
+        "hit_ratio": round(hits / lookups, 4) if lookups else None,
+        "inserts": inserts,
+        "drops_full": drops_full,
+        "owner_resets": owner_resets,
+        "approx_bytes": approx_bytes,
+        "approx_mb": round(approx_bytes / 2**20, 2),
+    }
+
+
 def rss_mb() -> float:
     try:
         with open("/proc/self/status", encoding="ascii") as f:
@@ -226,6 +252,8 @@ def main() -> int:
 
     total_raw = total_text = total_tokens = 0
     parse_seconds = encode_seconds = 0.0
+    batch_bytes_list: list[int] = []
+    batch_tokens_list: list[int] = []
     batch_times: list[float] = []
     progress: list[dict] = []
     verify = {"checked": 0, "failed": 0, "failures": []}
@@ -248,6 +276,8 @@ def main() -> int:
         parse_seconds += (t_parsed - t_first) + (t0 - t_parsed)
         encode_seconds += t1 - t0
         batch_times.append(t1 - t0)
+        batch_bytes_list.append(text_bytes)
+        batch_tokens_list.append(ntok)
         total_raw += raw_bytes
         total_text += text_bytes
         total_tokens += ntok
@@ -322,6 +352,20 @@ def main() -> int:
                 sorted(batch_times)[min(len(batch_times) - 1, int(len(batch_times) * 0.99))] * 1e3, 2
             ) if batch_times else None,
             "batches": len(batch_times),
+            "batch_p50_ms": round(statistics.median(batch_times) * 1e3, 2) if batch_times else None,
+            "batch_max_ms": round(max(batch_times) * 1e3, 2) if batch_times else None,
+            "batch_mad_ms": (
+                round(statistics.median([abs(t - statistics.median(batch_times)) for t in batch_times]) * 1e3, 2)
+                if batch_times else None
+            ),
+            "text_bytes_per_batch_median": statistics.median(batch_bytes_list) if batch_bytes_list else None,
+            "tokens_per_batch_median": statistics.median(batch_tokens_list) if batch_tokens_list else None,
+        },
+        # I2/I4 诊断：批延迟原始样本与 memo 统计（仅 BBPE_DIAG=1 时非零）
+        "diag": {
+            "batch_times_s": [round(t, 6) for t in batch_times],
+            # 注意：getter 是"读取并清零"，不能用 hasattr 探测（hasattr 会触发一次读取并丢弃）。
+            "memo": _memo_diag(tok),
         },
         "memory": {
             "stages_mb": stages,

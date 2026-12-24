@@ -25,7 +25,8 @@ bbpe —— byte-level BPE 工具链（统一入口）
   decode    用模型把 id 序列解码回文本（encode 的逆操作）
 
 词表规模单位（全部一致）:
-  总词表 = 256 基础字节 + merges 数 K。train / sweep / cut 三处同口径。
+  普通词表项数 = 256 基础字节 + merges 数 K。train / sweep / cut 三处同口径。
+  实际词表项数还包括 special；ID 跨度为最大 token ID + 1（可能含空洞）。
 
 示例:
   bbpe train --input data/train.jsonl --vocab 2000 --output output/vocab.json
@@ -34,19 +35,42 @@ bbpe —— byte-level BPE 工具链（统一入口）
   bbpe decode --model output/vocab.json --ids 1,2,3,4
   bbpe inspect output/vocab.json --validate-only
 
-提示: 每个子命令也可单独调用（train / encode / ...），参数完全相同。
+提示: 用 bbpe help <子命令> 查看详细帮助，用 bbpe --version 查询程序版本。
+      Cargo 完整安装还可独立调用各子命令；pip CLI 包仅提供 bbpe。
 ";
 
+/// A call without any arguments; the executable maps this to exit code 2.
+#[derive(Debug)]
+pub struct MissingCommand;
+
+impl std::fmt::Display for MissingCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(USAGE)
+    }
+}
+
+impl std::error::Error for MissingCommand {}
+
 pub fn run(args: &[String]) -> CliResult {
+    match args {
+        [] => return Err(MissingCommand.into()),
+        [flag] if matches!(flag.as_str(), "-h" | "--help" | "help") => {
+            super::util::write_stdout(USAGE.as_bytes(), false)?;
+            return Ok(());
+        }
+        [flag] if super::util::is_version_flag(flag) => {
+            super::util::write_version()?;
+            return Ok(());
+        }
+        [flag, command] if flag == "help" => {
+            let help = super::util::command_help(command)
+                .ok_or_else(|| format!("未知子命令: {command}\n\n{USAGE}"))?;
+            super::util::write_stdout(help.as_bytes(), false)?;
+            return Ok(());
+        }
+        _ => {}
+    }
     super::util::init_tracing_once();
-    if args.is_empty() {
-        eprint!("{USAGE}");
-        std::process::exit(2);
-    }
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print!("{USAGE}");
-        return Ok(());
-    }
     let rest: Vec<String> = args[1..].to_vec();
     match args[0].as_str() {
         "train" => train::run(rest),

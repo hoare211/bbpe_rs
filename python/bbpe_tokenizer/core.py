@@ -1,13 +1,16 @@
+from __future__ import annotations
+
 import json
 import os
 import sys
 import tempfile
 import threading
 from contextlib import contextmanager
-from typing import List, Dict, Union, Optional
+from dataclasses import fields
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 # 导入局部的配置类
-from .config import TokenizerGlobalConfig
+from .config import TokenizerGlobalConfig, _validate_chat_template_version
 # 导入通过 Maturin 编译打包进来的 Rust 底层引擎
 from . import bbpe_rs
 
@@ -21,7 +24,7 @@ def _checkpoint_lock(directory):
     平台边界（D03）：本实现依赖 Unix `flock`。Windows 没有 `fcntl`，
     此前会在 `import fcntl` 处抛出与用户操作毫无关联的 ImportError；
     现在给出可理解的限制说明。本阶段**不**承诺 Windows 支持，也不提供
-    替代锁；跨平台的强事务语义需另行设计。
+    替代锁；跨平台的强事务语义需另行设计（见 当前状态与支持矩阵）。
     """
     with _CHECKPOINT_LOCK:
         try:
@@ -46,8 +49,9 @@ class BBTokenizer:
         self.config = config
 
     @classmethod
-    def from_pretrained(cls, model_dir: str) -> "BBTokenizer":
-        """从文件夹加载模型和配置（JSON 格式）"""
+    def from_pretrained(cls, model_dir: Union[str, os.PathLike[str]]) -> "BBTokenizer":
+        """从目录读取 tokenizer.json；内嵌配置优先于外部配置。"""
+        model_dir = os.fspath(model_dir)
         with _checkpoint_lock(model_dir):
             return cls._load_checkpoint(model_dir)
 
@@ -55,43 +59,35 @@ class BBTokenizer:
     def _load_checkpoint(cls, model_dir):
         json_path = os.path.join(model_dir, "tokenizer.json")
         config_path = os.path.join(model_dir, "tokenizer_config.json")
+        core_tokenizer = bbpe_rs.BBPETokenizer(json_path)
         with open(json_path, "r", encoding="utf-8") as model_file:
-            snapshot = json.load(model_file)
-        embedded_config = snapshot.get("_bbpe_config")
-
-        # M6（重要修复）：原实现优先检测 `tokenizer.bbpe`，并打印
-        # "⚡ 启动 Mmap 零拷贝加载"，随后把该路径交给 Rust 侧
-        # `bbpe_rs.BBPETokenizer(path)`。但 Rust 端 `BBPETokenizer::load` 只有
-        # `serde_json::from_reader` 一条路径，**不存在任何二进制/mmap 加载实现**
-        # （已全量搜索确认）。因此该分支是死功能：一旦磁盘上出现 .bbpe 文件
-        # （用户手建、改名、或未来产物），加载会在 JSON 解析阶段直接失败。
-        # 声称支持却不支持，比不支持更糟 —— 在 Rust 侧真正实现二进制序列化
-        # 之前，这里只认 JSON。
-        if not os.path.exists(json_path):
-            raise FileNotFoundError(f"在 {model_dir} 中找不到 tokenizer.json")
-        model_path = json_path
-
-        # 加载 Rust 底层引擎
-        core_tokenizer = bbpe_rs.BBPETokenizer(model_path)
-
-        # 加载配置
-        config = TokenizerGlobalConfig()
-        cfg_data = embedded_config
+            cfg_data = json.load(model_file).get("_bbpe_config")
         if cfg_data is None and os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
                 cfg_data = json.load(f)
-        for k, v in (cfg_data or {}).items():
-            if hasattr(config, k):
-                setattr(config, k, v)
+        cfg_data = cfg_data or {}
+        version = _validate_chat_template_version(
+            cfg_data.get("chat_template_version", 1), context=f"checkpoint {model_dir!r}："
+        )
+        config = TokenizerGlobalConfig(chat_template_version=version)
+        for field in fields(config):
+            name = field.name
+            if name != "chat_template_version" and name in cfg_data:
+                setattr(config, name, cfg_data[name])
+        # 旧 checkpoint 常把历史模板直接保存在 chat_template，没有任何
+        # 覆盖标记。逐字保留；新 checkpoint 只有显式覆盖才走自定义 Jinja。
+        if cfg_data.get("chat_template_custom", True) and "chat_template" in cfg_data:
+            config.chat_template = cfg_data["chat_template"]
 
         return cls(core_tokenizer, config)
 
-    def save_pretrained(self, save_dir: str):
+    def save_pretrained(self, save_dir: Union[str, os.PathLike[str]]) -> None:
         """保存模型核心文件与配置供下游使用。
 
         Notes:
             产物固定为 `tokenizer.json`（JSON 格式）。当前 Rust 引擎仅支持
             JSON 加载，不存在二进制缓存格式（见 from_pretrained 的 M6 说明）。
+            无效的 `chat_template_version` 在创建目录或暂存文件前抛出 `ValueError`。
 
         提交点与保证（D02，公开契约）：
             - 两个文件**分别**原子替换，不是多文件联合事务。
@@ -104,6 +100,7 @@ class BBTokenizer:
               `os.replace` 之间被杀时同样可能留下部分提交。恢复方式：重新调用
               `save_pretrained`（模型仍是旧版本，配置可由内嵌快照重建）。
         """
+        save_dir = os.fspath(save_dir)
         cfg_data = self.config.to_dict()
         config_json = json.dumps(cfg_data, indent=4, ensure_ascii=False)
         os.makedirs(save_dir, exist_ok=True)
@@ -172,11 +169,10 @@ class BBTokenizer:
                         f"checkpoint 已提交，但暂存文件清理失败：{detail}"
                     )
 
-    def encode(self, text: str, allowed_special: Optional[List[str]] = None):
-        """
-        全功能编码方法：
-        返回包含 ids, tokens, offsets 的富文本对象。
-        默认拒绝对一切特殊字符的解析 (防注入最高防御)。
+    def encode(self, text: str, allowed_special: Optional[List[str]] = None) -> bbpe_rs.Encoding:
+        """返回 `Encoding`；offsets 是原文 UTF-8 字节区间。
+
+        默认不解析 special token。`tokens` 只用于展示，使用 `decode(ids)` 还原原文。
         """
         return self._core.encode(text, allowed_special=allowed_special)
 
@@ -207,10 +203,10 @@ class BBTokenizer:
         利用底层 Rayon 线程池，完全忽略特殊字符解析，不返回 offsets 对齐信息，仅返回 Token ID 列表。
         适用于海量纯文本 (如几十万字小说) 的极致安全、极速分词。
 
-        *警告：请勿在依赖 os.fork() 的多进程环境 (如 PyTorch DataLoader / Celery) 中盲目调用，以防线程池死锁。
-         （本方法与上方的 encode_parallel 一样使用 Rayon 全局线程池，该警告此前只写在后者身上。）
-
-        R4-4：预分词失败时抛 RuntimeError（与 encode_parallel 同口径）。
+        `None` 和 `0` 自动选择进程级有界线程池，可能复用现有池；正数指定
+        容量，最多缓存 3 种容量。短文本可能走串行，超线程预算或预分词失败会
+        抛 RuntimeError。list、只读 buffer 和单次消费 DLPack 沿用同一调度。
+        推理运行时初始化后请勿在 fork 子进程复用，请使用 spawn。
         """
         return self._core.encode_ordinary_parallel(text, num_threads=num_threads)
 
@@ -255,7 +251,21 @@ class BBTokenizer:
         add_generation_prompt: bool = False,
         tokenize: bool = True
     ) -> Union[str, List[int]]:
-        """推理侧绝对主力：提供 Jinja2 渲染"""
+        """渲染对话模板。
+
+        v2 的 `tokenize=True` 走与 SFT 相同的安全分段：role/content 均按
+        ordinary 编码，BOS/EOS 只从已注册 special 取单一 ID；不会把正文中的
+        special 文本当作控制符，也不会因跨边界 BPE 合并改变 SFT IDs。
+        v1 与自定义模板保持 Jinja 渲染及历史 special 解析行为。
+        """
+        version = _validate_chat_template_version(self.config.chat_template_version)
+        if tokenize and version == 2 and self.config._custom_chat_template is None:
+            return [
+                token
+                for _, prefix, response in self._dialogue_turns(messages, version, add_generation_prompt)
+                for part in (prefix, response)
+                for token in part
+            ]
         # R4-19：chat_template 来自模型目录（`tokenizer_config.json`），对
         # 不可信模型目录而言就是**不可信输入**。普通 `jinja2.Environment` 允许
         # 模板访问任意属性 / 调用任意方法（`''.__class__.__mro__[1]...` 式
@@ -296,38 +306,43 @@ class BBTokenizer:
             )
         return ids[0]
 
-    def encode_dialogue_safely(self, messages: List[Dict[str, str]]) -> Dict[str, List[int]]:
-        """
-        【大厂核心机密】训练侧 (SFT) 绝对主力：
-        绕过字符串拼接带来的注入风险，自动生成 labels (-100)。
-        """
-        # 特殊字符需要被正确解析为单个 ID，因此开启 ["all"]
-        # R4-18：BOS/EOS 必须恰好对应一个 special ID，否则显式失败
+    def _dialogue_turns(
+        self, messages: List[Dict[str, str]], version: int, add_generation_prompt: bool = False
+    ) -> Iterator[Tuple[str, List[int], List[int]]]:
+        """按已校验的版本逐轮产出 (role, 前缀 IDs, 正文与尾部 IDs)，不跨段合并。"""
+        if version == 2 and not messages and not add_generation_prompt:
+            return
         bos_id = self._special_id(self.config.bos_token, "bos_token")
-        eos_id = self._special_id(self.config.eos_token, "eos_token")
-        nl_id = self.encode("\n", allowed_special=["all"]).ids[0]
+        eos = [self._special_id(self.config.eos_token, "eos_token")] if messages or version == 1 else []
 
+        def encode_role(role: str) -> List[int]:
+            if version == 1:
+                return self.encode(role, allowed_special=["all"]).ids
+            return self.encode_ordinary(role)
+
+        # v1 保留对换行的历史 special 解析；v2 换行也是普通文本。
+        newline = [encode_role("\n")[0]] if version == 1 else self.encode_ordinary("\n")
+        for msg in messages:
+            role = msg["role"]
+            prefix = [bos_id] + encode_role(role) + newline
+            response = self.encode_ordinary(msg["content"]) + eos + newline
+            yield role, prefix, response
+        if add_generation_prompt:
+            role = self.config.role_assistant
+            yield role, [bos_id] + encode_role(role) + newline, []
+
+    def encode_dialogue_safely(self, messages: List[Dict[str, str]]) -> Dict[str, List[int]]:
+        """按内置对话格式产生 SFT IDs 和 labels，不执行自定义 Jinja 模板。
+
+        除 assistant 正文、EOS 和末尾换行外，其余 labels 均为 -100；
+        `role_assistant` 可配置。正文始终按普通文本编码，v2 的角色也如此。
+        """
+        version = _validate_chat_template_version(self.config.chat_template_version)
         input_ids = []
         labels = []
-
-        for msg in messages:
-            role_ids = [bos_id] + self.encode(msg["role"], allowed_special=["all"]).ids + [nl_id]
-
-            # 【性能与安全双丰收】：这里正好换成极速的 encode_ordinary！
-            # 用户的 content 绝对不需要解析出 offsets，且绝对不允许解析特殊字符
-            content_ids = self.encode_ordinary(msg["content"])
-
-            tail_ids = [eos_id, nl_id]
-            turn_ids = role_ids + content_ids + tail_ids
-
-            input_ids.extend(turn_ids)
-
-            # 构建 PyTorch 训练所需的 Label 掩码
-            if msg["role"] == self.config.role_assistant:
-                turn_labels = [-100] * len(role_ids) + content_ids + tail_ids
-            else:
-                turn_labels = [-100] * len(turn_ids)
-
-            labels.extend(turn_labels)
-
+        for role, prefix, response in self._dialogue_turns(messages, version):
+            input_ids.extend(prefix)
+            input_ids.extend(response)
+            labels.extend([-100] * len(prefix))
+            labels.extend(response if role == self.config.role_assistant else [-100] * len(response))
         return {"input_ids": input_ids, "labels": labels}

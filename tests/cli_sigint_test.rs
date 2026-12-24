@@ -16,6 +16,77 @@ use std::time::{Duration, SystemTime};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+#[test]
+fn fur24_human_output_returns_io_errors_without_panicking() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tmp_dir();
+    let model = dir.join("model.json");
+    let corpus = dir.join("corpus.txt");
+    let output = dir.join("trained.json");
+    fs::write(&corpus, "ab ab hello world\n".repeat(8)).unwrap();
+    let vocab: std::collections::BTreeMap<String, Vec<u8>> = (0u16..256)
+        .map(|id| (id.to_string(), vec![id as u8]))
+        .collect();
+    let model_data = serde_json::json!({
+        "vocab": vocab, "merges": {}, "pre_tokenizer_pattern": "(?s).+"
+    });
+    fs::write(&model, serde_json::to_vec(&model_data).unwrap()).unwrap();
+    let model_arg = model.to_str().unwrap();
+    let cases: &[&[&str]] = &[
+        &["encode", "--model", model_arg, "--text", "abc"],
+        &["inspect", model_arg, "--validate-only"],
+        &[
+            "train",
+            "--input",
+            corpus.to_str().unwrap(),
+            "--format",
+            "text",
+            "--vocab",
+            "260",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    ];
+    for &args in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bbpe"));
+        cmd.args(args);
+        let check = |out: std::process::Output| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("写入 stdout 失败") && !stderr.contains("panicked"),
+                "{stderr}"
+            );
+        };
+        #[cfg(target_os = "linux")]
+        check(
+            cmd.stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+                .output()
+                .unwrap(),
+        );
+        // Closing the peer before launching the child makes the broken pipe deterministic.
+        let (writer, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        check(cmd.stdout(OwnedFd::from(writer)).output().unwrap());
+    }
+    assert!(!output.exists());
+
+    let (writer, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    let out = Command::new(env!("CARGO_BIN_EXE_bbpe"))
+        .args(["decode", "--model", model_arg, "--ids", "97"])
+        .stderr(OwnedFd::from(writer))
+        .output()
+        .unwrap();
+    // Both the statistics and final error diagnostics target the broken stderr.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn tmp_dir() -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(

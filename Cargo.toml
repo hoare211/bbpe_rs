@@ -1,6 +1,6 @@
 [package]
 name = "bbpe_rs"
-version = "0.5.5"
+version = "0.6.0"
 edition = "2024"
 # nit4：edition 2024 要求 Rust ≥ 1.85。声明 rust-version（MSRV）后，
 #       低版本工具链会在构建时给出明确错误，而不是一堆难懂的语法报错。
@@ -12,7 +12,8 @@ homepage = "https://github.com/hoare211/bbpe_rs"
 readme = "README.md"
 keywords = ["bpe", "tokenizer", "nlp", "text-processing", "vocabulary"]
 categories = ["text-processing", "command-line-utilities"]
-# bin 全部显式声明，关闭自动发现避免归属不明
+# bin 全部显式声明（发布形态只决定"打包哪几个 bin"，见 scripts/release.sh），
+# 关闭自动发现避免归属不明
 autobins = false
 # crates.io 只需要能构建 Rust 库/二进制的文件。Python 包装、基准脚本、CI 配置
 # 与中文手册属于仓库侧资产，不进发布包（也避免 tar 内的非 ASCII 路径）。
@@ -129,6 +130,11 @@ test = false
 [[bin]]
 name = "bench"
 
+# 单变量 A/B 基准驱动（§13.3）：变体由 BBPE_VARIANT_* 环境变量切换，不进发布包。
+[[bin]]
+name = "bench_ab"
+test = false
+
 [[bin]]
 name = "bbpe_jsonl_bench"
 
@@ -144,12 +150,24 @@ name = "freeze_probe"
 name = "bench_attribution"
 test = false
 
+# ---------- 历史评审测试 ----------
+# 已合并到 `tests/reviews/main.rs` 这**一个**测试目标（名为 `reviews`）。
+# 各期文件（review_YYYYMMDD.rs）放在 tests/reviews/ 子目录下作为模块编入，
+# 避免"一个评审文件 = 一个 50MB+ 测试二进制"。新增评审请见该文件顶部说明。
+
 [dependencies]
 # 2026-11-07 依赖升级实测（41MB jsonl / vocab 8000 / 本机）：
 #   训练中位 4.046s → 3.742s（-7.5%），提升来自 regex 1.13 + memchr 2.8.3 +
 #   sonic-rs 0.5.10（预分词扫描与 JSON 解析）；编码吞吐持平（3.05 → 3.03 MB/s，
 #   噪声内）。训练结果 merges 指纹完全一致，两套 cargo test / clippy / pytest 全绿。
 #   结论：收益集中在底层扫描原语，升级后必须做确定性对拍（见 docs/reviews/README.md）。
+# 2026-11-29 兼容性依赖维护升级（64MiB JSONL / vocab 8256 / 8 线程，5 批中位）：
+#   训练 28.241s → 28.289s（+0.17%，噪声内）；编码 1/4/8 线程
+#   12.13/23.57/27.90 → 12.13/22.59/27.79 MiB/s。首轮 4 线程 -4.16% 未稳定复现：
+#   同 socket 8MiB 复测 -1.23%（CI 跨 0），20MiB 单 socket 8 线程 -0.26%；
+#   ahash 反向升级与 regex 分组回退均无稳定责任效应。merges/vocab 指纹与
+#   217 个绑定用例完全一致，全量门禁通过；技术归因未找到稳定责任库，但存在
+#   小幅单线程负向信号。用户最终裁定暂不接受本次升级，已回退至基线，仅保留记录，以后再议。
 rayon = "1.12"           # 工业级并行与树状规约
 rustc-hash = "2.1"      # FxHashMap 极速哈希
 fancy-regex = "0.18"     # C2：原 "*"，钉住上界（见下方说明）

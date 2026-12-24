@@ -20,6 +20,8 @@ from pathlib import Path
 from bbpe_tokenizer import (
     BBPETrainer,
     CancellationToken,
+    CorpusFileError,
+    PatternFlavor,
     TextFileReader,
     TrainerConfig,
     TrainingCancelled,
@@ -94,6 +96,63 @@ class TestSampling(_CorpusCase):
             with self.assertRaises(ValueError):
                 t.train(TextFileReader(str(self.corpus)), sample_rate=bad)
             t.reset()
+
+    def test_invalid_output_plans_do_not_change_files_or_trainer(self):
+        trainer = self._trainer()
+        old = self.root / "old.txt"
+        old.write_bytes(b"OLD")
+        new_file = self.root / "future"
+        original = self.corpus.read_bytes()
+        before = set(self.root.iterdir())
+        for sample_out, heldout_out in [
+            (old, ""),
+            (old, str(self.root / "future") + "/"),
+            (old, old / "held.txt"),
+            (new_file, new_file / "held.txt"),
+            (old, self.root),
+        ]:
+            with self.subTest(sample_out=sample_out, heldout_out=heldout_out):
+                with self.assertRaisesRegex(ValueError, "heldout_out"):
+                    trainer.train(
+                        TextFileReader(self.corpus), sample_rate=1.0, sample_out=sample_out,
+                        heldout_rate=0.2, heldout_out=heldout_out,
+                    )
+                self.assertEqual(set(self.root.iterdir()), before)
+                self.assertEqual(old.read_bytes(), b"OLD")
+                self.assertEqual(self.corpus.read_bytes(), original)
+                self.assertFalse(trainer.is_trained())
+        config = TrainerConfig(300)
+        with self.assertRaisesRegex(ValueError, "pattern.*不能为空"):
+            config.with_pattern(PatternFlavor.custom(""))
+        trainer.train(TextFileReader(self.corpus), sample_rate=1.0, max_bytes=1)
+        self.assertTrue(trainer.is_trained())
+
+    def test_input_and_output_io_errors_guide_retry(self):
+        trainer = self._trainer()
+        source = self.root / "missing-input.txt"
+        with self.assertRaises(CorpusFileError) as source_error:
+            trainer.train(TextFileReader(source), sample_rate=1.0)
+        self.assertIn(str(source), str(source_error.exception))
+        self.assertIn("读权限", str(source_error.exception))
+
+        old = self.root / "old.txt"
+        old.write_bytes(b"OLD")
+        target = self.root / "missing" / "held.txt"
+        with self.assertRaises(RuntimeError) as output_error:
+            trainer.train(
+                TextFileReader(self.corpus), sample_rate=1.0, sample_out=old,
+                heldout_rate=0.2, heldout_out=target,
+            )
+        error = output_error.exception
+        self.assertNotIsInstance(error, CorpusFileError)
+        self.assertIn(str(target), str(error))
+        self.assertIn("创建暂存文件", str(error))
+        self.assertIn("父目录", str(error))
+        self.assertNotIn(str(self.corpus), str(error))
+        self.assertEqual(old.read_bytes(), b"OLD")
+        self.assertEqual(set(self.root.iterdir()), {self.corpus, old})
+        trainer.train(TextFileReader(self.corpus), sample_rate=1.0, max_bytes=1)
+        self.assertTrue(trainer.is_trained())
 
     def test_temp_sample_cleaned_after_cancel(self):
         # 训练前置位，避免小语料下训练早于定时器完成导致的时序抖动；

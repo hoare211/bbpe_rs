@@ -123,6 +123,42 @@ print("BUDGET_BOUNDED", outcome, flush=True)
 '''
 
 
+CONTAINER_CHILD = r'''
+import os
+import sys
+from pathlib import Path
+from bbpe_tokenizer import BBPETokenizer
+
+cpus = sorted(os.sched_getaffinity(0))
+os.sched_setaffinity(0, cpus[:2])
+tok = BBPETokenizer(sys.argv[1])
+text = "abc def 0123456789\n" * 1000
+method = getattr(tok, "encode_ordinary_parallel" + sys.argv[2])
+
+def workers():
+    return {
+        task.name for task in Path("/proc/self/task").iterdir()
+        if (task / "comm").read_text().startswith("bbpe-par-")
+    }
+
+expected = len(tok.encode_ordinary(text))
+assert not workers()
+assert len(method(text)) == expected
+pool = workers()
+assert len(pool) == 2, pool
+assert len(method(text, 0)) == expected
+assert workers() == pool
+assert len(method(text, 1)) == expected
+assert len(method(text, 2)) == expected
+try:
+    method(text, 1000)
+except RuntimeError as exc:
+    assert "预算" in str(exc) or "budget" in str(exc).lower(), str(exc)
+else:
+    raise AssertionError("容器绕过并行线程预算")
+'''
+
+
 @unittest.skipUnless(os.name == "posix" and hasattr(os, "fork"), "requires POSIX fork")
 class TestInferenceRuntime(unittest.TestCase):
     @classmethod
@@ -182,6 +218,10 @@ class TestInferenceRuntime(unittest.TestCase):
             self.skipTest("requires at least two available CPUs")
         out = self.run_child(BUDGET_CHILD)
         self.assertIn("BUDGET_BOUNDED", out)
+        # 每种容器都在独立进程测试，不能借用某个先前 API 已创建的池。
+        for suffix in ("", "_buffer", "_dlpack"):
+            with self.subTest(container=suffix or "list"):
+                self.run_child(CONTAINER_CHILD, suffix)
 
 
 if __name__ == "__main__":

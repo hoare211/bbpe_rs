@@ -1,5 +1,5 @@
 //! 有界推理池缓存；默认池与显式容量池均使用共享预算，不使用 Rayon 全局池。
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 #[cfg(test)]
 use crate::inference_runtime::ThreadBudget;
@@ -39,9 +39,14 @@ impl Registry {
         let result = slot
             .get_or_init(|| {
                 let reservation = Arc::new(reserve()?);
-                rayon::ThreadPoolBuilder::new()
+                let (started_tx, started_rx) = mpsc::channel();
+                let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(n)
                     .thread_name(|i| format!("bbpe-par-{i}"))
+                    .start_handler(move |_| {
+                        // 发布前每个 worker 通知一次；部分构建失败时接收端可以先退出。
+                        let _ = started_tx.send(());
+                    })
                     .spawn_handler(move |thread| {
                         let reservation = reservation.clone();
                         let mut builder = std::thread::Builder::new();
@@ -58,8 +63,16 @@ impl Registry {
                         Ok(())
                     })
                     .build()
-                    .map(Arc::new)
-                    .map_err(|e| format!("构建 {n} 线程受限池失败: {e}"))
+                    .map_err(|e| format!("构建 {n} 线程受限池失败: {e}"))?;
+                // recv 只阻塞当前 OS 线程，不会像 Rayon broadcast 那样执行宿主池的
+                // 其他任务，避免同一线程重入尚未发布的 OnceLock。通知来自新池 worker，
+                // 不依赖宿主执行任何任务；构建失败则不会等待未创建的 worker。
+                for _ in 0..pool.current_num_threads() {
+                    started_rx
+                        .recv()
+                        .map_err(|e| format!("等待 {n} 线程受限池启动失败: {e}"))?;
+                }
+                Ok(Arc::new(pool))
             })
             .clone();
         if result.is_err() {
@@ -166,12 +179,19 @@ mod tests {
     fn concurrent_same_capacity_builds_once() {
         let registry = Registry::default();
         let budget = ThreadBudget::new(2);
+        let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| registry.get(2, || budget.reserve(2)).unwrap()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        registry.get(2, || budget.reserve(2)).unwrap()
+                    })
+                })
                 .collect();
             let pools: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
             assert!(pools.iter().all(|p| Arc::ptr_eq(p, &pools[0])));
+            assert_eq!(budget.snapshot(), (2, 2));
         });
     }
 }

@@ -18,6 +18,7 @@
 // 非法字节序列必须在调用前自行处理（from_utf8_lossy 会引入 U+FFFD，改变序列）。
 
 use super::util::CliResult;
+use super::util::stdoutln;
 use crate::tokenizer::{BBPETokenizer, LoadOptions};
 use std::collections::HashSet;
 
@@ -26,6 +27,9 @@ use std::collections::HashSet;
 const TOKEN_PREVIEW: usize = 64;
 
 pub fn run(args: Vec<String>) -> CliResult {
+    if super::util::check_args("encode", &args)? {
+        return Ok(());
+    }
     let mut model = String::new();
     let mut text_arg: Option<String> = None;
     let mut file: Option<String> = None;
@@ -101,32 +105,32 @@ pub fn run(args: Vec<String>) -> CliResult {
                 .map(|(s, e)| vec![*s, *e])
                 .collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string(&value)?);
+        super::util::write_json(&value)?;
         return Ok(());
     }
 
-    println!("== bbpe encode ==");
-    println!("  模型: {model}");
-    println!("  文本 {} 字节 ⟹ {} tokens", text.len(), enc.ids.len());
-    println!(
+    stdoutln!("== bbpe encode ==")?;
+    stdoutln!("  模型: {model}")?;
+    stdoutln!("  文本 {} 字节 ⟹ {} tokens", text.len(), enc.ids.len())?;
+    stdoutln!(
         "  ids: {}",
         enc.ids
             .iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",")
-    );
-    println!("  tokens:");
+    )?;
+    stdoutln!("  tokens:")?;
     for (i, (id, t)) in enc.ids.iter().zip(&enc.tokens).enumerate() {
         if i >= TOKEN_PREVIEW {
-            println!(
+            stdoutln!(
                 "    …（其余 {} 个略；完整输出用 --json）",
                 enc.ids.len() - i
-            );
+            )?;
             break;
         }
         let (s, e) = enc.offsets[i];
-        println!("    [{i:>4}] id={id:<6} bytes={s}..{e} {t:?}");
+        stdoutln!("    [{i:>4}] id={id:<6} bytes={s}..{e} {t:?}")?;
     }
     Ok(())
 }

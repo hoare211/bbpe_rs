@@ -5,9 +5,17 @@ use sonic_rs::{Deserialize, JsonValueTrait};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn report_read_error(error: &std::io::Error) {
+    // Do not mask the original read error with a panic if stderr is unusable.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "⚠️  bbpe_rs: 语料读取发生 IO 错误，迭代提前终止（其后语料未被统计）: {error}"
+    );
+}
 
 #[inline(always)]
 pub(crate) fn strip_newline(buf: &[u8]) -> &[u8] {
@@ -323,9 +331,7 @@ impl CorpusReader {
                             // M4 / R4-7：IO 错误 ≠ EOF。strict 模式下作为 Err 产出
                             // （调用方显式失败）；非严格模式保持旧行为：告警 + 计数 + 终止。
                             Err(e) => {
-                                eprintln!(
-                                    "⚠️  bbpe_rs: 语料读取发生 IO 错误，迭代提前终止（其后语料未被统计）: {e}"
-                                );
+                                report_read_error(&e);
                                 count_io_error(&stats);
                                 if strict {
                                     io_failed = true;
@@ -374,9 +380,7 @@ impl CorpusReader {
                             // M4 / R4-7：IO 错误 ≠ EOF。strict 模式下作为 Err 产出
                             // （调用方显式失败）；非严格模式保持旧行为：告警 + 计数 + 终止。
                             Err(e) => {
-                                eprintln!(
-                                    "⚠️  bbpe_rs: 语料读取发生 IO 错误，迭代提前终止（其后语料未被统计）: {e}"
-                                );
+                                report_read_error(&e);
                                 count_io_error(&stats);
                                 if strict {
                                     io_failed = true;
@@ -434,9 +438,7 @@ impl CorpusReader {
                             // M4 / R4-7：IO 错误 ≠ EOF。strict 模式下作为 Err 产出
                             // （调用方显式失败）；非严格模式保持旧行为：告警 + 计数 + 终止。
                             Err(e) => {
-                                eprintln!(
-                                    "⚠️  bbpe_rs: 语料读取发生 IO 错误，迭代提前终止（其后语料未被统计）: {e}"
-                                );
+                                report_read_error(&e);
                                 count_io_error(&stats);
                                 if strict {
                                     io_failed = true;
@@ -569,9 +571,7 @@ impl CorpusReader {
                             // 模式保持旧行为（告警 + 计数 + 终止），且计入 io_errors
                             // 而非 skipped_lines（后者无法表达"整个剩余文件未读"）。
                             Err(e) => {
-                                eprintln!(
-                                    "⚠️  bbpe_rs: 语料读取发生 IO 错误，迭代提前终止（其后语料未被统计）: {e}"
-                                );
+                                report_read_error(&e);
                                 count_io_error(&stats);
                                 if strict {
                                     io_failed = true;
