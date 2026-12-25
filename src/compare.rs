@@ -190,7 +190,7 @@ pub fn compare_states(a: &BpeState, b: &BpeState, at: &[usize]) -> CompareReport
         positional: PositionalMatch {
             matched: pos_match,
             compared: n,
-            ratio: (n > 0).then(|| pos_match as f64 / n as f64),
+            ratio: (n > 0).then_some(pos_match as f64 / n as f64),
         },
         at: segments,
     }
