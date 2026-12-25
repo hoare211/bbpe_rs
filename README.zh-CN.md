@@ -31,120 +31,129 @@ English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README
   或独占交接给 CPU Tensor，无需先物化为 Python `list[int]`。
 - **Rust 核心零 `unsafe`** —— FFI 相关的 `unsafe` 仅隔离在 Python 绑定层。
 
-## 安装与快速上手
+## 快速上手
 
-| 需求 | 安装 | 获得的内容 |
-|---|---|---|
-| 只用 Python | `python -m pip install bbpe_tokenizer` | Python API，不含 CLI 或 Torch |
-| 只用命令行 | `python -m pip install bbpe_tokenizer_cli` | 仅原生 `bbpe`，不含 Python API |
-| Python + CLI | `python -m pip install "bbpe_tokenizer[cli]"` | Python API 与匹配版本的原生 `bbpe` |
-| Rust 库 | `cargo add bbpe_rs` | Rust API，默认不启用 PyO3 |
-| Cargo CLI | `cargo install bbpe_rs --locked --bin bbpe` | 仅把 `bbpe` 放入 PATH，不安装 `cut` 等通用名称 |
-
-pip 包需要 Python 3.8+；已发布 wheel 不需要 Rust，源码构建需要 Rust 1.85+
-（edition 2024）。完整 release 压缩包包含 8 个正式独立子命令、旧别名和 4 个
-进阶工具；v2 演示包仅包含 `train` 与 `inspect`。基准和探针不是另一套正式训练
-API，详见[分发说明](docs/使用说明.md#3-安装与构建)。
-
-### CLI
+环境要求：Rust 1.85+（edition 2024）；只有 Python 绑定需要 Python 3.8+。
 
 ```bash
-(
-  set -euo pipefail
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
-  mkdir -p "$work/output"
-  for _ in $(seq 1 100); do
-    printf 'hello world 你好世界\nbyte pair encoding merges frequent pairs\n'
-  done > "$work/train.txt"
-  model="$work/output/vocab.json"
+git clone https://github.com/hoare211/bbpe_rs.git
+cd bbpe_rs
 
-  bbpe train --input "$work/train.txt" --format text --vocab 300 --output "$model"
-  bbpe inspect "$model" --validate-only
-  bbpe encode --model "$model" --text '你好世界' --json |
-    bbpe decode --model "$model" --ids-stdin --raw
-  printf '\n'
-)
+# 纯 CLI：不拉 pyo3，编译更快
+cargo build --release --no-default-features
 ```
 
-`--vocab 300` 表示最多 44 条 merge（另有 256 个基础字节）。执行
-`bbpe --help`、`bbpe train --help` 或 `bbpe help train` 查看参数说明。脚本可用
-`--json`；`decode --raw` 则保留原文有没有末尾换行。`bbpe --version` 是程序版本，
-不是模型的 `format_version`。源码构建可执行 `cargo build --release --locked --bin bbpe`。
+建一个小语料并训练：
+
+```bash
+mkdir -p data output
+for _ in $(seq 1 100); do
+  printf '{"text": "hello world 你好世界"}\n{"text": "byte pair encoding merges frequent pairs"}\n{"text": "分词器需要足够多样的语料"}\n'
+done > data/train.jsonl
+
+./target/release/bbpe train \
+    --input data/train.jsonl --format jsonl \
+    --vocab 300 --output output/vocab.json
+
+./target/release/bbpe inspect output/vocab.json
+./target/release/bbpe encode --model output/vocab.json --text 'hello world'
+./target/release/bbpe decode --model output/vocab.json --ids 104,101,108   # hel
+```
+
+`--vocab 300` 表示 256 个基础字节 + 44 条 merge。上面重复三次的句子只是冒烟
+语料，真实训练请换成自己的数据。
+
+每个子命令也可作为独立 bin 调用（`train`、`inspect`、`encode`、`decode` …），
+或统一用 `bbpe <子命令>`。用 `bbpe --help` 或 `bbpe <子命令> --help` 查看全部参数
+（`bbpe --version` 显示程序版本，不是 `format_version`）。
 
 ### 大语料
 
-把自己的语料放到 `data/large.jsonl`，每行是一个 `{"text": "..."}` 对象：
-
 ```bash
-bbpe train \
+./target/release/bbpe train \
     --input data/large.jsonl --format jsonl \
     --vocab 100256 --output output/vocab_100k.json \
     --sample-rate 0.2 --heldout-rate 0.005 --heldout-out output/heldout.jsonl
 ```
 
-未配置采样和 held-out 时全量训练。`--sample-rate` 按行随机采样；只配置
-held-out 时，剩余行全部用于训练。如需 `--max-bytes` 或 `--sample-out` 而不
-降采样，显式传 `--sample-rate 1`。峰值 RSS 预估为 `9.2 × 训练语料字节数`；
-超出可用内存预算时，预检可在训练前拒绝请求并提示降采样。
+不传 `--sample-rate`（或显式传 `--sample-rate 1`）即全量精确训练；传小数采样率
+则按行随机采样，并把 held-out 单独落盘。
+训练峰值 RSS 约为 `9.2 × 训练语料字节数`。开工前会做内存预检，超预算时直接给出
+可复制的降采样命令，而不是硬扛到 OOM。
 
 ### Python
 
-安装基础包后，可直接复制下面的示例。它在临时目录生成语料和模型，不依赖
-已有文件、CLI 或 Torch：
+```bash
+pip install bbpe_tokenizer
+
+# 从源码安装（需要 Rust 1.85+）：
+pip install maturin
+maturin develop --release        # 或：pip install .
+```
 
 ```python
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from bbpe_tokenizer import BBPETokenizer, BBPETrainer, TrainerConfig, JsonlFileReader
 
-from bbpe_tokenizer import BBPETokenizer, BBPETrainer, TextFileReader, TrainerConfig
+# 准备一份小示例语料（实际使用请换成自己的语料）
+Path("data").mkdir(exist_ok=True)
+Path("data/train.jsonl").write_text(
+    '{"text": "hello world 你好世界"}\n' * 100, encoding="utf-8"
+)
 
-with TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    corpus = root / "train.txt"
-    model = root / "vocab.json"
-    corpus.write_text("hello world 你好世界\n" * 100, encoding="utf-8")
+# 训练
+trainer = BBPETrainer(TrainerConfig(vocab_size=300))
+trainer.train(JsonlFileReader.static_text("data/train.jsonl"))
+Path("output").mkdir(exist_ok=True)
+trainer.save("output/vocab.json")
 
-    trainer = BBPETrainer(TrainerConfig(vocab_size=300))
-    trainer.train(TextFileReader(corpus))
-    trainer.save(model)
-
-    tok = BBPETokenizer(model)
-    ids = tok.encode_ordinary("你好世界")
-    assert tok.decode(ids) == "你好世界"
-    print(ids)
+# 编码 / 解码
+tok = BBPETokenizer("output/vocab.json")
+ids = tok.encode_ordinary("hello world")
+print(ids, tok.decode(ids))
 ```
 
-也可从 `bbpe_tokenizer.bbpe_rs` 导入同一个 `BBPETokenizer`。在同一 Python
-会话里，即使临时模型文件已移除，加载完成的 `tok` 仍可使用。大批量结果无需
-先物化为 Python `list[int]`：
+`torch` / `transformers` 是可选依赖，仅 `UTF8StrictLogitsProcessor` 需要：
+
+```bash
+pip install "bbpe_tokenizer[logits]"
+```
+
+大批量结果无需先物化为 Python `list[int]`：
 
 ```python
-text = "你好世界\n" * 10_000
-buf = tok.encode_ordinary_parallel_buffer(text, num_threads=2)
+buf = tok.encode_ordinary_parallel_buffer(text, num_threads=8)
 view = memoryview(buf)  # 只读、连续 int32
 ```
 
 `encode_ordinary_dlpack(text)` 可一次性独占交接给 `torch.from_dlpack(...)`。
 NumPy 为可选依赖：`pip install "bbpe_tokenizer[numpy]"`。
 
-`bbpe_tokenizer[logits]` 安装可选的 `torch` / `transformers`，供
-`UTF8StrictLogitsProcessor` 使用。它接收 `BBTokenizer` 包装类而非原生
-`BBPETokenizer`，约束 UTF-8 延续字节，但不是完整的 Unicode 校验器。见
-[CPU 示例](docs/使用说明.md#82-高层-bbtokenizer)。
+### 命令行（原生 CLI）
 
-### 源码安装与升级
+默认 Python 包不包含 `bbpe` 命令。通过 `cli` extra 同时安装 Python API 和原生 CLI：
 
-源码目录中可执行 `python -m pip install .` 安装 Python API；也可在已激活且
-装有 `maturin` 的虚拟环境中执行 `maturin develop --release`。组合升级请继续带
-extra：`python -m pip install --upgrade "bbpe_tokenizer[cli]"`。卸载两个包可用
-`python -m pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`。如果 PATH 中还有
-Cargo 版本，可用 `command -v bbpe` 确认实际调用来源。
+```bash
+pip install "bbpe_tokenizer[cli]"
+```
+
+也可以只安装独立原生 CLI（不拉取 Python API 包和 `jinja2`）：
+
+```bash
+pip install bbpe_tokenizer_cli
+```
+
+安装后的 `bbpe` 是原生可执行文件，运行时不启动 Python 解释器，也不导入扩展模块。
+组合升级请继续带 extra：`pip install --upgrade "bbpe_tokenizer[cli]"`（extras 不会永久保存）。
+完整卸载可执行 `pip uninstall bbpe_tokenizer bbpe_tokenizer_cli`。如果 `PATH` 中同时有
+Cargo 构建的 `bbpe`，可用 `command -v bbpe` 确认当前调用的是哪一个。
 
 ## 性能
 
 以下为单机 43 GB 内存 + SSD、中文网页语料、10 万词表下的实测值，仅供参考，
-不构成性能承诺。
+不构成性能承诺。0.6.0 在 9.95 GB 语料（15 万 merges）上的端到端训练相比
+0.5.5 在 48 线程下快约 2.18 倍、8 线程下快约 1.86 倍，详见
+[CHANGELOG.md](https://github.com/hoare211/bbpe_rs/blob/main/CHANGELOG.md)。
 
 | 场景 | 吞吐 |
 |---|---|
@@ -162,11 +171,10 @@ cargo run --release --bin bench -- data/corpus.jsonl 2256 2
 
 模型是单个 JSON 文档（`format = "bbpe-rs-model"`、`format_version = 1`），包含
 字节词表、有序 merge 列表、预分词 pattern、special tokens 与 `meta` 块。缺少
-`format` / `pre_tokenizer_pattern` 的 v0 旧模型可迁移；先将原训练正则写入
-`training-pattern.txt`：
+`format` / `pre_tokenizer_pattern` 的 v0 旧模型可迁移：
 
 ```bash
-bbpe inspect --migrate legacy_tokenizer.json vocab_v1.json --pattern "$(cat training-pattern.txt)"
+bbpe inspect --migrate legacy_tokenizer.json vocab_v1.json --pattern "<训练时使用的 pattern>"
 ```
 
 ## 目录结构
@@ -183,8 +191,10 @@ docs/           使用说明（中文）
 
 ## 文档
 
-- [使用说明](docs/使用说明.md) —— CLI 参考、Python API、模型契约与故障排查。
+- [docs/使用说明.md](https://github.com/hoare211/bbpe_rs/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) —— 完整使用说明：CLI 参考、Python API、
+  模型契约、故障排查。
 - [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md) —— 英文 README。
+- [CHANGELOG.md](https://github.com/hoare211/bbpe_rs/blob/main/CHANGELOG.md) —— 版本变更与接口迁移说明。
 
 ## 发布（维护者）
 
