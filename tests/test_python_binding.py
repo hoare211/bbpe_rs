@@ -233,6 +233,46 @@ class TestRustBBPEBindings(unittest.TestCase):
             )
             self.assertEqual(a.offsets, b.offsets, f"offsets 不一致：allowed={allowed}")
 
+    def test_s21_full_encode_specials_across_byte_threshold(self):
+        root = Path(self.tmp.name)
+        corpus = root / "s21-specials.txt"
+        model = root / "s21-specials.json"
+        corpus.write_text(("x" * 1024 + "\n") * 8, encoding="utf-8")
+        start, end = "<|start|>", "<|end|>"
+        trainer = bbpe_rs.BBPETrainer(
+            bbpe_rs.TrainerConfig(VOCAB).with_special_tokens([start, end])
+        )
+        trainer.train(bbpe_rs.TextFileReader(corpus))
+        trainer.save(model)
+        tok = bbpe_rs.BBPETokenizer(model)
+        prefix = "中" + start + end
+        start_at = len("中".encode())
+        end_at = start_at + len(start)
+        prefix_bytes = end_at + len(end)
+        specials = [(start, (start_at, end_at)), (end, (end_at, prefix_bytes))]
+        for size in ((1 << 20) - 1, 1 << 20, (1 << 20) + 1):
+            text = prefix + "x" * (size - prefix_bytes)
+            for allowed, expected in (
+                (None, []),
+                (["unknown", start, start], specials[:1]),
+                ([start, "all"], specials),
+            ):
+                with self.subTest(size=size, allowed=allowed):
+                    enc = tok.encode(text, allowed_special=allowed)
+                    reference = tok.encode_parallel(text, allowed_special=allowed, num_threads=1)
+                    self.assertEqual(enc.ids, reference.ids)
+                    self.assertEqual(enc.tokens, reference.tokens)
+                    self.assertEqual(enc.offsets, reference.offsets)
+                    self.assertEqual(enc.offsets[-1][1], size)
+                    self.assertEqual(
+                        [
+                            (token, offset)
+                            for tid, token, offset in zip(enc.ids, enc.tokens, enc.offsets)
+                            if tok.is_special_id(tid)
+                        ],
+                        expected,
+                    )
+
     def test_a3_long_text_serial_parallel_agree(self):
         text = ("Hello 世界! 这是一个基于 Rust 的分词器测试。\n" * 500) + "x" * 6000
         a = self.tokenizer.encode(text)
@@ -324,6 +364,40 @@ class TestRustBBPEBindings(unittest.TestCase):
             "编码期间未释放 GIL：worker 线程无法推进（R4-16 回归）",
         )
         th.join(10.0)
+
+    def test_s21_full_short_encode_releases_gil_during_allowlist_processing(self):
+        extracted = threading.Event()
+        progressed = threading.Event()
+        ready = threading.Event()
+
+        class Allowlist(list):
+            def __iter__(self):
+                yield from super().__iter__()
+                extracted.set()  # PyO3 已取完所有 Python 字符串，Rust 尚未解析名单。
+
+        def worker():
+            ready.set()
+            if extracted.wait(5):
+                # 排除仅在空闲窗口里碰巧抢到 GIL；给 Rust 名单解析时间开始运行。
+                time.sleep(0.01)
+                progressed.set()
+
+        allowed = Allowlist(f"unknown-special-token-{i:08d}" for i in range(400_000))
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        self.assertTrue(ready.wait(5))
+        previous = sys.getswitchinterval()
+        try:
+            # 禁止 Python 名单提取阶段的自动轮转；短文本本身也不应耗费 10ms。
+            sys.setswitchinterval(10)
+            result = self.tokenizer.encode("abc", allowed_special=allowed)
+            during_encode = progressed.is_set()
+        finally:
+            sys.setswitchinterval(previous)
+            th.join(5)
+        self.assertTrue(result.ids)
+        self.assertTrue(extracted.is_set())
+        self.assertTrue(during_encode, "短文本的 Rust 白名单处理期间未释放 GIL")
 
     def test_r4_16_serial_encode_releases_gil(self):
         self._assert_gil_released(self.tokenizer.encode_ordinary)

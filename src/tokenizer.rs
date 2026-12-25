@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Write};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use tracing::info; // 新增
 
@@ -185,27 +186,348 @@ fn parse_nonneg_id(s: &str) -> Option<i32> {
     }
 }
 
-#[derive(Eq, PartialEq)]
+/// §21 复核的紧凑堆项：4 × u32 = 16 B。`rank` 即合并产物的 token id（加载期已把
+/// id 跨度限制在 [`MAX_MODEL_ID_SPAN`] 内），`pos` 为 chunk 内字节下标。
+#[derive(Eq, PartialEq, Clone, Copy)]
 struct MergeItem {
+    rank: u32,
+    pos: u32,
+    id0: u32,
+    id1: u32,
+}
+
+/// §21 A/B 对照：复核前的 24 B 布局（`i32 + usize + i32 + i32`）。
+#[derive(Eq, PartialEq, Clone, Copy)]
+struct MergeItemWide {
     rank: i32,
     pos: usize,
     id0: i32,
     id1: i32,
 }
 
-impl Ord for MergeItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.pos.cmp(&self.pos))
+/// 堆项的最小接口：合并循环只经由它读写候选，不关心实际布局。
+trait MergeCandidate: Ord + Copy {
+    fn make(rank: i32, pos: usize, id0: i32, id1: i32) -> Self;
+    fn rank(self) -> i32;
+    fn pos(self) -> usize;
+    fn id0(self) -> i32;
+    fn id1(self) -> i32;
+}
+
+/// 堆序：`rank` 越小越先出堆；同 rank 时位置靠前者先。两种布局共用同一全序。
+macro_rules! impl_item_ord {
+    ($t:ty) => {
+        impl Ord for $t {
+            #[inline(always)]
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .rank
+                    .cmp(&self.rank)
+                    .then_with(|| other.pos.cmp(&self.pos))
+            }
+        }
+
+        impl PartialOrd for $t {
+            #[inline(always)]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+    };
+}
+impl_item_ord!(MergeItem);
+impl_item_ord!(MergeItemWide);
+
+impl MergeCandidate for MergeItem {
+    #[inline(always)]
+    fn make(rank: i32, pos: usize, id0: i32, id1: i32) -> Self {
+        debug_assert!(rank >= 0 && id0 >= 0 && id1 >= 0 && pos <= u32::MAX as usize);
+        Self {
+            rank: rank as u32,
+            pos: pos as u32,
+            id0: id0 as u32,
+            id1: id1 as u32,
+        }
+    }
+    #[inline(always)]
+    fn rank(self) -> i32 {
+        self.rank as i32
+    }
+    #[inline(always)]
+    fn pos(self) -> usize {
+        self.pos as usize
+    }
+    #[inline(always)]
+    fn id0(self) -> i32 {
+        self.id0 as i32
+    }
+    #[inline(always)]
+    fn id1(self) -> i32 {
+        self.id1 as i32
     }
 }
 
-impl PartialOrd for MergeItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl MergeCandidate for MergeItemWide {
+    #[inline(always)]
+    fn make(rank: i32, pos: usize, id0: i32, id1: i32) -> Self {
+        Self {
+            rank,
+            pos,
+            id0,
+            id1,
+        }
     }
+    #[inline(always)]
+    fn rank(self) -> i32 {
+        self.rank
+    }
+    #[inline(always)]
+    fn pos(self) -> usize {
+        self.pos
+    }
+    #[inline(always)]
+    fn id0(self) -> i32 {
+        self.id0
+    }
+    #[inline(always)]
+    fn id1(self) -> i32 {
+        self.id1
+    }
+}
+
+/// 候选堆的最小接口。
+trait MergeHeap {
+    type Item: MergeCandidate;
+    fn push_candidate(&mut self, rank: i32, pos: usize, id0: i32, id1: i32);
+    fn pop_candidate(&mut self) -> Option<Self::Item>;
+}
+
+macro_rules! impl_heap_for_binary_heap {
+    ($t:ty) => {
+        impl MergeHeap for BinaryHeap<$t> {
+            type Item = $t;
+            #[inline(always)]
+            fn push_candidate(&mut self, rank: i32, pos: usize, id0: i32, id1: i32) {
+                self.push(<$t as MergeCandidate>::make(rank, pos, id0, id1));
+            }
+            #[inline(always)]
+            fn pop_candidate(&mut self) -> Option<Self::Item> {
+                BinaryHeap::pop(self)
+            }
+        }
+    };
+}
+impl_heap_for_binary_heap!(MergeItem);
+impl_heap_for_binary_heap!(MergeItemWide);
+
+/// 短 chunk 的栈上候选堆。容量上限的依据：初始扫描最多压入 `len - 1` 项，此后每次
+/// **生效**的合并净增不超过 1 项（弹出 1、至多压入 2），生效合并数 ≤ `len - 1`，
+/// 故任意时刻堆内元素 ≤ `2 (len - 1)`；`len ≤ 64` 时不超过 126。
+const SMALL_HEAP_CAP: usize = 160;
+
+struct SmallHeap {
+    buf: [MergeItem; SMALL_HEAP_CAP],
+    len: usize,
+    /// 不可能触发的兜底：证明上限被破坏时把溢出项放到这里而不是丢数据。
+    overflow: Vec<MergeItem>,
+}
+
+impl SmallHeap {
+    fn new() -> Self {
+        const EMPTY: MergeItem = MergeItem {
+            rank: 0,
+            pos: 0,
+            id0: 0,
+            id1: 0,
+        };
+        Self {
+            buf: [EMPTY; SMALL_HEAP_CAP],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl MergeHeap for SmallHeap {
+    type Item = MergeItem;
+
+    #[inline(always)]
+    fn push_candidate(&mut self, rank: i32, pos: usize, id0: i32, id1: i32) {
+        let item = MergeItem::make(rank, pos, id0, id1);
+        if self.len >= SMALL_HEAP_CAP {
+            self.overflow.push(item);
+            return;
+        }
+        let mut i = self.len;
+        self.len += 1;
+        // 上浮（sift-up）
+        while i > 0 {
+            let parent = (i - 1) >> 1;
+            if self.buf[parent] >= item {
+                break;
+            }
+            self.buf[i] = self.buf[parent];
+            i = parent;
+        }
+        self.buf[i] = item;
+    }
+
+    #[inline(always)]
+    fn pop_candidate(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.overflow.pop() {
+            return Some(item);
+        }
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let last = self.buf[self.len];
+        let out = self.buf[0];
+        let n = self.len;
+        if n > 0 {
+            let mut i = 0usize;
+            loop {
+                let left = 2 * i + 1;
+                if left >= n {
+                    break;
+                }
+                let right = left + 1;
+                let child = if right < n && self.buf[right] > self.buf[left] {
+                    right
+                } else {
+                    left
+                };
+                if self.buf[child] <= last {
+                    break;
+                }
+                self.buf[i] = self.buf[child];
+                i = child;
+            }
+            self.buf[i] = last;
+        }
+        Some(out)
+    }
+}
+
+/// 合并工作区的最小接口：循环体只经由它访问数组与堆，通用（堆分配、可复用）
+/// 与短 chunk（栈上）两种实现共用同一段合并逻辑。
+///
+/// 数组与堆必须能**同时**可变借用，故由 [`MergeWorkspace::parts`] 一次性交出。
+trait MergeWorkspace {
+    type Item: MergeCandidate;
+    /// 填入 `ids` 并建立 `prev / next / deleted`。
+    fn fill(&mut self, bytes: &[u8]);
+    fn parts(&mut self, len: usize) -> WorkParts<'_, Self::Heap>;
+    type Heap: MergeHeap<Item = Self::Item>;
+}
+
+struct WorkParts<'a, H: MergeHeap> {
+    ids: &'a mut [i32],
+    prev: &'a mut [isize],
+    next: &'a mut [isize],
+    deleted: &'a mut [bool],
+    heap: &'a mut H,
+}
+
+/// 通用工作区：借用 [`BpeScratch`] 的各数组（容量跨 chunk 复用）。
+struct VecWork<'a, T: MergeCandidate> {
+    ids: &'a mut Vec<i32>,
+    prev: &'a mut Vec<isize>,
+    next: &'a mut Vec<isize>,
+    deleted: &'a mut Vec<bool>,
+    heap: &'a mut BinaryHeap<T>,
+}
+
+impl<T: MergeCandidate> MergeWorkspace for VecWork<'_, T>
+where
+    BinaryHeap<T>: MergeHeap<Item = T>,
+{
+    type Item = T;
+    type Heap = BinaryHeap<T>;
+
+    #[inline(always)]
+    fn fill(&mut self, bytes: &[u8]) {
+        self.heap.clear();
+        let len = bytes.len();
+        self.ids.clear();
+        self.ids.extend(bytes.iter().map(|&b| b as i32));
+        self.prev.clear();
+        self.prev.extend((0..len).map(|i| i as isize - 1));
+        self.next.clear();
+        self.next.extend((0..len).map(|i| i as isize + 1));
+        self.deleted.clear();
+        self.deleted.resize(len, false);
+    }
+
+    #[inline(always)]
+    fn parts(&mut self, len: usize) -> WorkParts<'_, Self::Heap> {
+        WorkParts {
+            ids: &mut self.ids[..len],
+            prev: &mut self.prev[..len],
+            next: &mut self.next[..len],
+            deleted: &mut self.deleted[..len],
+            heap: self.heap,
+        }
+    }
+}
+
+/// 短 chunk（≤ 64 字节）专用：全部存储在栈上，不触碰线程局部工作区。
+struct StackWork {
+    ids: [i32; SHORT_CHUNK_MAX],
+    prev: [isize; SHORT_CHUNK_MAX],
+    next: [isize; SHORT_CHUNK_MAX],
+    deleted: [bool; SHORT_CHUNK_MAX],
+    heap: SmallHeap,
+}
+
+impl MergeWorkspace for StackWork {
+    type Item = MergeItem;
+    type Heap = SmallHeap;
+
+    #[inline(always)]
+    fn fill(&mut self, bytes: &[u8]) {
+        for (slot, &b) in self.ids.iter_mut().zip(bytes) {
+            *slot = b as i32;
+        }
+        let len = bytes.len();
+        for i in 0..len {
+            self.prev[i] = i as isize - 1;
+            self.next[i] = i as isize + 1;
+            self.deleted[i] = false;
+        }
+    }
+
+    #[inline(always)]
+    fn parts(&mut self, len: usize) -> WorkParts<'_, SmallHeap> {
+        WorkParts {
+            ids: &mut self.ids[..len],
+            prev: &mut self.prev[..len],
+            next: &mut self.next[..len],
+            deleted: &mut self.deleted[..len],
+            heap: &mut self.heap,
+        }
+    }
+}
+
+/// 短 chunk 专用实现的字节上限。
+const SHORT_CHUNK_MAX: usize = 64;
+
+#[derive(Default)]
+struct BpeScratch {
+    ids: Vec<i32>,
+    prev: Vec<isize>,
+    next: Vec<isize>,
+    deleted: Vec<bool>,
+    heap: BinaryHeap<MergeItem>,
+    /// §21 A/B 对照（`BBPE_VARIANT_S21_MERGE_ITEM=A`）使用的 24 B 堆项。
+    heap_wide: BinaryHeap<MergeItemWide>,
+    /// 仅 A/B 变体 `BBPE_VARIANT_I3A_OFFSETS=A` 使用（旧逐字节偏移数组）。
+    /// B 路径从不触碰它，保持为空 Vec。
+    legacy_offsets: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static BPE_SCRATCH: RefCell<BpeScratch> = RefCell::new(BpeScratch::default());
 }
 
 // ---------- 编码热路径优化（2026-11-05）----------
@@ -224,21 +546,222 @@ fn pack_pair_key(p0: i32, p1: i32) -> u64 {
     ((p0 as u32 as u64) << 32) | (p1 as u32 as u64)
 }
 
-/// 每线程复用的 BPE 工作区。`clear()` 保留容量，热路径上零分配。
-#[derive(Default)]
-struct BpeScratch {
-    ids: Vec<i32>,
-    prev: Vec<isize>,
-    next: Vec<isize>,
-    deleted: Vec<bool>,
-    heap: BinaryHeap<MergeItem>,
-    /// 仅 A/B 变体 `BBPE_VARIANT_I3A_OFFSETS=A` 使用（旧逐字节偏移数组）。
-    /// B 路径从不触碰它，保持为空 Vec。
-    legacy_offsets: Vec<(usize, usize)>,
+// ---------- §21：基础字节对直接表（I3b） ----------
+//
+// 初始候选扫描里每个相邻对都是**两个原始字节**（id < 256）。把这类查找从
+// `FxHashMap<u64, i32>` 挪到 65536 格的稠密数组：一次下标访问替代一次哈希探测。
+// 不含负产物时，只收录 `merges` 中两侧均 < 256 的规则，直接保存产物 ID，
+// 用 `BYTE_PAIR_EMPTY`（-1）表示无规则。含任意负产物时，整个表填充
+// `BYTE_PAIR_DISABLED`（`i32::MIN`）；查到该值就回退哈希表。
+const BYTE_PAIR_CELLS: usize = 1 << 16;
+const BYTE_PAIR_EMPTY: i32 = -1;
+const BYTE_PAIR_DISABLED: i32 = i32::MIN;
+
+#[inline(always)]
+fn byte_pair_index(p0: i32, p1: i32) -> Option<usize> {
+    // 无符号比较同时排除负数：`as u32` 把负值变成 ≥ 2^31。
+    if (p0 as u32) < 256 && (p1 as u32) < 256 {
+        Some(((p0 as u32) << 8) as usize | p1 as usize)
+    } else {
+        None
+    }
 }
 
-thread_local! {
-    static BPE_SCRATCH: RefCell<BpeScratch> = RefCell::new(BpeScratch::default());
+/// 直命中表只验证不超过该长度的词表项（参考 BPE 对超长项最坏是 O(n²)）。
+const SINGLE_HIT_MAX_TOKEN_BYTES: usize = 64;
+/// 单表的总工作量上限：词表扫描槽位数 + Σ len²。
+const SINGLE_HIT_MAX_WORK: u64 = 1 << 26;
+/// 进程内同时参与建表的线程上限，包含调用线程。
+const SINGLE_HIT_MAX_WORKERS: usize = 4;
+static SINGLE_HIT_WORKERS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+struct SingleHitPermit<'a> {
+    in_use: &'a AtomicUsize,
+    workers: usize,
+}
+
+impl<'a> SingleHitPermit<'a> {
+    fn try_acquire(in_use: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let limit = limit.min(SINGLE_HIT_MAX_WORKERS);
+        let mut used = in_use.load(AtomicOrdering::Relaxed);
+        while used < limit {
+            match in_use.compare_exchange_weak(
+                used,
+                limit,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        in_use,
+                        workers: limit - used,
+                    });
+                }
+                Err(actual) => used = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for SingleHitPermit<'_> {
+    fn drop(&mut self) {
+        self.in_use.fetch_sub(self.workers, AtomicOrdering::Relaxed);
+    }
+}
+
+/// special 和长度 ≤ 2 的项无需验证。超预算时返回 `None`，整表跳过。
+fn single_hit_plan<'a>(
+    state: &'a BpeState,
+    special_ids: &HashSet<i32>,
+) -> Option<Vec<(i32, &'a [u8])>> {
+    let mut work = state.vocab.capacity() as u64;
+    if work > SINGLE_HIT_MAX_WORK {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for (&id, bytes) in &state.vocab {
+        let n = bytes.len();
+        if !(3..=SINGLE_HIT_MAX_TOKEN_BYTES).contains(&n) || special_ids.contains(&id) {
+            continue;
+        }
+        work += (n as u64) * (n as u64);
+        if work > SINGLE_HIT_MAX_WORK {
+            return None;
+        }
+        entries.push((id, bytes.as_slice()));
+    }
+    Some(entries)
+}
+
+/// 合并核心的路径选择（纯函数，边界由测试直接覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergePath {
+    /// ≤ 64 字节：栈上数组 + 栈上候选堆。
+    Stack,
+    /// 16 B 堆项的通用工作区。
+    VecCompact,
+    /// 24 B 堆项的通用工作区：A/B 对照、超长 chunk（位置超出 u32）或含负合并产物。
+    VecWide,
+}
+
+#[inline(always)]
+fn merge_path(len: usize, stack_enabled: bool, wide: bool, has_negative_merge: bool) -> MergePath {
+    let compact_ok = !wide && !has_negative_merge && len <= u32::MAX as usize;
+    if compact_ok && stack_enabled && len <= SHORT_CHUNK_MAX {
+        MergePath::Stack
+    } else if compact_ok {
+        MergePath::VecCompact
+    } else {
+        MergePath::VecWide
+    }
+}
+
+/// 合并查找的唯一实现（I3b）。
+///
+/// 两侧均 < 256 时查直接表，否则查 `merges_fast`；`BBPE_VARIANT_I3B_BYTE_TABLE=A`
+/// 时一律走哈希表（复核前实现，供单变量 A/B）。
+#[inline(always)]
+fn merge_lookup_fast(
+    state: &BpeState,
+    byte_pair: &[i32],
+    p0: i32,
+    p1: i32,
+    diag: bool,
+) -> Option<i32> {
+    if !crate::bench_variant::i3b_byte_table_legacy() {
+        if let Some(idx) = byte_pair_index(p0, p1) {
+            let v = byte_pair[idx];
+            if v == BYTE_PAIR_DISABLED {
+                // 负产物模型整体停用直接表，保留有符号哈希语义。
+            } else {
+                return if v == BYTE_PAIR_EMPTY { None } else { Some(v) };
+            }
+        }
+    }
+    let key = pack_pair_key(p0, p1);
+    if diag {
+        diag_add(&DIAG_PAIR_LOOKUPS, 1);
+    }
+    state.merges_fast.get(&key).copied()
+}
+
+// ---------- §21 诊断：BPE 合并核心的工作量计数 ----------
+//
+// 仅 `BBPE_DIAG=1` 时累加（与 memo 诊断同一开关）；热路径只多一次静态布尔读。
+// 用于判定各候选的"可节省工作量"上限，不参与任何算法逻辑。
+static DIAG_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_CHUNK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SHORT64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_INIT_PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_BYTE_PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_INIT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_NOCAND_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_NOCAND_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_HEAP_PUSH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_HEAP_POP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_STALE_POP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_MERGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_OUT_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_PAIR_LOOKUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SINGLE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// §21 诊断快照（累计值，读取后清零）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BpeDiagStats {
+    /// 进入合并核心的 chunk 数与总字节（不含长度 ≤ 2 的快速路径与 memo 命中）
+    pub chunks: u64,
+    pub chunk_bytes: u64,
+    /// 其中长度 ≤ 64 的 chunk 数
+    pub short64: u64,
+    /// 初始候选扫描检查的相邻对数量
+    pub init_pairs: u64,
+    /// 其中两侧均为原始字节的对数
+    pub byte_pairs: u64,
+    /// 初始扫描命中的候选数
+    pub init_hits: u64,
+    /// 没有任何候选、逐字节输出的 chunk 数与字节数
+    pub nocand_chunks: u64,
+    pub nocand_bytes: u64,
+    pub heap_push: u64,
+    pub heap_pop: u64,
+    /// 出堆后被判过期丢弃的项数
+    pub stale_pop: u64,
+    /// 实际生效的合并次数
+    pub merges: u64,
+    pub out_tokens: u64,
+    /// 非原始字节对的查找次数（均走哈希表）
+    pub pair_lookups: u64,
+    /// "单 token 直命中"表命中的 chunk 数
+    pub single_hits: u64,
+}
+
+/// 读取并清零 BPE 合并核心诊断（`BBPE_DIAG=1` 时才有非零值）。
+pub fn take_bpe_diag_stats() -> BpeDiagStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Relaxed);
+    BpeDiagStats {
+        chunks: take(&DIAG_CHUNKS),
+        chunk_bytes: take(&DIAG_CHUNK_BYTES),
+        short64: take(&DIAG_SHORT64),
+        init_pairs: take(&DIAG_INIT_PAIRS),
+        byte_pairs: take(&DIAG_BYTE_PAIRS),
+        init_hits: take(&DIAG_INIT_HITS),
+        nocand_chunks: take(&DIAG_NOCAND_CHUNKS),
+        nocand_bytes: take(&DIAG_NOCAND_BYTES),
+        heap_push: take(&DIAG_HEAP_PUSH),
+        heap_pop: take(&DIAG_HEAP_POP),
+        stale_pop: take(&DIAG_STALE_POP),
+        merges: take(&DIAG_MERGES),
+        out_tokens: take(&DIAG_OUT_TOKENS),
+        pair_lookups: take(&DIAG_PAIR_LOOKUPS),
+        single_hits: take(&DIAG_SINGLE_HITS),
+    }
+}
+
+#[inline(always)]
+fn diag_add(counter: &std::sync::atomic::AtomicU64, n: u64) {
+    counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 // ---------- chunk 级 memo（2026-11-05）----------
@@ -247,7 +770,7 @@ thread_local! {
 // （理想命中率上限 77.8%，top10 个 chunk 占 33.7%）⟹ 短 chunk 的合并结果
 // 高度可复用。纯汉字长段（510B chunk）命中率为 0，故只缓存短 chunk。
 //
-// 只在**裸 ID 路径**（`track == None`）生效：带 offsets 的调用需要逐 token 的
+// 只在**裸 ID 路径**（`Track::None`）生效：带 offsets 的调用需要逐 token 的
 // 字节区间，无法直接复用缓存。缓存按 tokenizer 实例隔离（`owner`），避免
 // 同一线程先后使用两个模型时串味。
 const MEMO_MAX_CHUNK: usize = 32; // 只缓存 ≤32 字节的 chunk
@@ -636,12 +1159,6 @@ impl BpeState {
             fast.insert(pack_pair_key(p0, p1), new_id);
         }
         self.merges_fast = fast;
-    }
-
-    /// 热路径查表：一次 u64 哈希（FxHash）替代 `(i32,i32)` 元组的 SipHash。
-    #[inline(always)]
-    fn merge_lookup(&self, p0: i32, p1: i32) -> Option<i32> {
-        self.merges_fast.get(&pack_pair_key(p0, p1)).copied()
     }
 
     pub fn load(filepath: &str) -> Result<Self, BbpeError> {
@@ -1149,9 +1666,38 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// `bpe_merge_core` 的 `track` 参数类型：`(token 字符串表, 偏移表)`。
-/// 抽出别名以避免 `clippy::type_complexity`，并让签名自解释。
-type Track<'a> = (&'a mut Vec<String>, &'a mut Vec<(usize, usize)>);
+/// `bpe_merge_core` 的收集粒度：只产出 id、另带偏移、或完整 `Encoding` 三元组。
+///
+/// `Offsets` 不生成 token 字符串：调用方只需要 ids / offsets 时省掉每个 token
+/// 一次 `String` 分配与拷贝（§21 实验路径，输出与完整路径的 ids/offsets 逐项一致）。
+enum Track<'a> {
+    None,
+    /// 仅归因构建使用（§21 的 with_offsets 实验）。
+    #[cfg(feature = "bench-attribution")]
+    Offsets(&'a mut Vec<(usize, usize)>),
+    Full(&'a mut Vec<String>, &'a mut Vec<(usize, usize)>),
+}
+
+impl Track<'_> {
+    #[inline(always)]
+    fn is_none(&self) -> bool {
+        matches!(self, Track::None)
+    }
+
+    /// 记录一个输出 token。`None` 模式下内联后为空。
+    #[inline(always)]
+    fn push(&mut self, tok: &BBPETokenizer, id: i32, offset: (usize, usize)) {
+        match self {
+            Track::None => {}
+            #[cfg(feature = "bench-attribution")]
+            Track::Offsets(off) => off.push(offset),
+            Track::Full(tokens, off) => {
+                tokens.push(tok.token_string(id));
+                off.push(offset);
+            }
+        }
+    }
+}
 
 pub struct BBPETokenizer {
     pre_tokenizer: PreTokenizer,
@@ -1186,6 +1732,171 @@ pub struct BBPETokenizer {
 
     /// 本实例的唯一标识，用于隔离线程局部 chunk 缓存（防止同线程多模型串味）。
     memo_owner: u64,
+
+    /// I3b：`(byte0, byte1) → 合并产物 id` 的 65536 格直接表。
+    /// `BYTE_PAIR_EMPTY` 表示无规则，`BYTE_PAIR_DISABLED` 表示回退 `state.merges_fast`。
+    byte_pair: Box<[i32]>,
+    /// §21 "单 token 直命中"表：**加载期自验证**过的 `字节串 → id`。
+    ///
+    /// 仅当对 vocab 项的字节串跑一遍参考 BPE（[`reference_bpe_inline`]）恰好得到 `[id]`
+    /// 时才收入；命中即等价于做完整合并，故不改变任何输出。
+    single_hit: FxHashMap<Box<[u8]>, i32>,
+    /// `single_hit` 中最长的键；更长的 chunk 不查表。
+    single_hit_max_len: usize,
+    /// 模型含负的合并产物：停用依赖"id ≥ 0"的优化。
+    has_negative_merge: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试用：各路径实际被进入的次数（按位叠加：栈 / 紧凑 / 宽）。
+    static MATCH_PATH_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 参考 BPE：不依赖候选堆、工作区与任何 §21 优化表的直白实现，语义为
+/// "反复选取当前序列中 `(rank, pos)` 最小的相邻对并合并"，与
+/// [`BBPETokenizer::bpe_merge_loop`] 的出堆规则一致。只用于加载期自验证与
+/// 测试对拍（每次合并后只重算受影响的两格，扫描本身不做哈希）。
+///
+/// 查表走 `state.merges_fast`（`merges` 的打包镜像，内容相同），省掉 SipHash。
+#[cfg(test)]
+fn reference_bpe(state: &BpeState, bytes: &[u8]) -> Vec<i32> {
+    /// 常规 token 长度远小于此值；超过则退回堆分配路径。
+    const INLINE: usize = 64;
+    if bytes.len() <= INLINE {
+        let mut ids = [0i32; INLINE];
+        let mut rank = [None::<i32>; INLINE];
+        let out = reference_bpe_inline(state, bytes, &mut ids, &mut rank);
+        return out.to_vec();
+    }
+    let lookup = |p0: i32, p1: i32| state.merges_fast.get(&pack_pair_key(p0, p1)).copied();
+    let mut ids: Vec<i32> = bytes.iter().map(|&b| b as i32).collect();
+    if ids.len() < 2 {
+        return ids;
+    }
+    // rank[i] = (ids[i], ids[i+1]) 的合并产物；None 表示不可合并。
+    let mut rank: Vec<Option<i32>> = (0..ids.len() - 1)
+        .map(|i| lookup(ids[i], ids[i + 1]))
+        .collect();
+    loop {
+        let best = rank
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.map(|r| (r, i)))
+            .min();
+        let Some((new_id, i)) = best else { break };
+        ids[i] = new_id;
+        ids.remove(i + 1);
+        rank.remove(i);
+        if i < rank.len() {
+            rank[i] = lookup(ids[i], ids[i + 1]);
+        }
+        if i > 0 {
+            rank[i - 1] = lookup(ids[i - 1], ids[i]);
+        }
+    }
+    ids
+}
+
+/// 参考 BPE 的栈上实现（`bytes.len() <= ids.len()`），零分配。
+/// 返回写入 `ids[..n]` 的结果切片。
+fn reference_bpe_inline<'a>(
+    state: &BpeState,
+    bytes: &[u8],
+    ids: &'a mut [i32; 64],
+    rank: &'a mut [Option<i32>; 64],
+) -> &'a [i32] {
+    let lookup = |p0: i32, p1: i32| state.merges_fast.get(&pack_pair_key(p0, p1)).copied();
+    let mut n = bytes.len();
+    for (slot, &b) in ids.iter_mut().zip(bytes) {
+        *slot = b as i32;
+    }
+    if n < 2 {
+        return &ids[..n];
+    }
+    for i in 0..n - 1 {
+        rank[i] = lookup(ids[i], ids[i + 1]);
+    }
+    loop {
+        let mut best: Option<(i32, usize)> = None;
+        for (i, &r) in rank[..n - 1].iter().enumerate() {
+            if let Some(r) = r {
+                if best.is_none_or(|(br, bi)| (r, i) < (br, bi)) {
+                    best = Some((r, i));
+                }
+            }
+        }
+        let Some((new_id, i)) = best else { break };
+        ids[i] = new_id;
+        n -= 1;
+        ids.copy_within(i + 2..n + 1, i + 1);
+        rank.copy_within(i + 2..n + 1, i + 1);
+        if i < n - 1 {
+            rank[i] = lookup(ids[i], ids[i + 1]);
+        }
+        if i > 0 {
+            rank[i - 1] = lookup(ids[i - 1], ids[i]);
+        }
+    }
+    &ids[..n]
+}
+
+fn build_single_hit(
+    state: &BpeState,
+    special_ids: &HashSet<i32>,
+    workers_in_use: &AtomicUsize,
+) -> (FxHashMap<Box<[u8]>, i32>, usize) {
+    type Hit = (Box<[u8]>, i32);
+
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let Some(permit) = SingleHitPermit::try_acquire(workers_in_use, parallelism) else {
+        return Default::default();
+    };
+    let Some(entries) = single_hit_plan(state, special_ids) else {
+        return Default::default();
+    };
+    if entries.is_empty() {
+        return Default::default();
+    }
+
+    let validate = |slice: &[(i32, &[u8])]| -> Vec<Hit> {
+        let mut ids = [0; SINGLE_HIT_MAX_TOKEN_BYTES];
+        let mut ranks = [None; SINGLE_HIT_MAX_TOKEN_BYTES];
+        slice
+            .iter()
+            .filter(|(id, bytes)| reference_bpe_inline(state, bytes, &mut ids, &mut ranks) == [*id])
+            .map(|(id, bytes)| (Box::from(*bytes), *id))
+            .collect()
+    };
+    let chunk_len = entries.len().div_ceil(permit.workers);
+    let batches = std::thread::scope(|scope| {
+        let mut chunks = entries.chunks(chunk_len);
+        let local = chunks.next().unwrap();
+        let mut handles = Vec::new();
+        let mut batches = Vec::new();
+        for slice in chunks {
+            match std::thread::Builder::new()
+                .name("bbpe-single-hit".to_owned())
+                .spawn_scoped(scope, move || validate(slice))
+            {
+                Ok(handle) => handles.push((slice, handle)),
+                Err(_) => batches.push(validate(slice)),
+            }
+        }
+        batches.push(validate(local));
+        for (slice, handle) in handles {
+            batches.push(handle.join().unwrap_or_else(|_| validate(slice)));
+        }
+        batches
+    });
+    let mut table = FxHashMap::default();
+    table.reserve(batches.iter().map(Vec::len).sum());
+    let mut max_len = 0;
+    for (bytes, id) in batches.into_iter().flatten() {
+        max_len = max_len.max(bytes.len());
+        table.insert(bytes, id);
+    }
+    (table, max_len)
 }
 
 static NEXT_TOKENIZER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1274,7 +1985,19 @@ impl BBPETokenizer {
     ///
     /// 入参 state 的自洽性由调用方保证；本方法不会代替 [`BpeState::validate`] 执行
     /// V1–V7 全量校验。需要替换已有分词器状态并验证，请用 [`Self::replace_state`]。
-    pub fn from_state(mut state: BpeState) -> Result<Self, BbpeError> {
+    pub fn from_state(state: BpeState) -> Result<Self, BbpeError> {
+        Self::from_state_with_single_hit(
+            state,
+            !crate::bench_variant::s21_single_hit_legacy(),
+            &SINGLE_HIT_WORKERS_IN_USE,
+        )
+    }
+
+    fn from_state_with_single_hit(
+        mut state: BpeState,
+        single_hit_enabled: bool,
+        workers_in_use: &AtomicUsize,
+    ) -> Result<Self, BbpeError> {
         // R03（2026-11-20 评审）：`merges_fast` 是 `merges` 的派生索引，编码热路径
         // **只**查它。训练器在内存里累积 `merges` 时不会维护该索引（它由 load /
         // truncate_to_k 负责重建），于是
@@ -1282,6 +2005,23 @@ impl BBPETokenizer {
         // merges，而"保存再加载"却正常 —— 同一份合法 state 两条路径结果不一致。
         // 派生索引的重建收敛到本方法：任何"由 state 构造分词器"的路径都不会漏。
         state.rebuild_merges_fast();
+
+        // 未经全量校验的模型可能含负合并产物。紧凑堆项把 rank 存成 u32，
+        // 会把负 rank 排到正 rank 之后；遇到这类模型回退到宽堆项，
+        // 保持与复核前完全一致的语义（负值照常可用；加载本身不因此报错）。
+        let has_negative_merge = state.merges.values().any(|&v| v < 0);
+
+        // I3b：基础字节对直接表（`merges` 中两侧均 < 256 的规则）。
+        let mut byte_pair = vec![BYTE_PAIR_EMPTY; BYTE_PAIR_CELLS].into_boxed_slice();
+        if has_negative_merge {
+            byte_pair.fill(BYTE_PAIR_DISABLED);
+        } else {
+            for (&(p0, p1), &new_id) in &state.merges {
+                if let Some(idx) = byte_pair_index(p0, p1) {
+                    byte_pair[idx] = new_id;
+                }
+            }
+        }
 
         for (text, &id) in &state.special_tokens {
             if text.is_empty() {
@@ -1417,6 +2157,13 @@ impl BBPETokenizer {
             special_token_ids.insert(id);
         }
 
+        let (single_hit, single_hit_max_len) =
+            if single_hit_enabled && !has_negative_merge && !state.merges.is_empty() {
+                build_single_hit(&state, &special_token_ids, workers_in_use)
+            } else {
+                Default::default()
+            };
+
         Ok(Self {
             pre_tokenizer,
             state,
@@ -1430,6 +2177,10 @@ impl BBPETokenizer {
             special_token_ids,
             allowed_matcher: Mutex::new(None),
             memo_owner: next_tokenizer_id(),
+            byte_pair,
+            single_hit,
+            single_hit_max_len,
+            has_negative_merge,
         })
     }
 
@@ -1826,6 +2577,30 @@ impl BBPETokenizer {
             return Err(cancel_error(cancel));
         }
         result
+    }
+
+    /// §21 实验路径：普通文本的 ids + UTF-8 字节偏移，不生成 token 字符串。
+    ///
+    /// 与 `encode_checked(text, ∅, false)` 的 `ids` / `offsets` 逐项一致；只供
+    /// 绑定层的归因入口使用，是否进入稳定 API 由 §21 的实测决定。
+    #[cfg(feature = "bench-attribution")]
+    pub(crate) fn encode_ordinary_with_offsets(
+        &self,
+        text: &str,
+        cancel: CancelCheck<'_>,
+    ) -> Result<(Vec<i32>, Vec<(usize, usize)>), BbpeError> {
+        crate::inference_runtime::check_process().map_err(BbpeError::CapacityExceeded)?;
+        let mut ids = Vec::new();
+        let mut offsets = Vec::new();
+        let result = self
+            .pre_tokenizer
+            .tokenize_with_checked_cancel(text, cancel, |chunk, off| {
+                self.bpe_merge_core(chunk, off, &mut ids, Track::Offsets(&mut offsets), cancel);
+            });
+        if cancelled(cancel) {
+            return Err(cancel_error(cancel));
+        }
+        result.map(|()| (ids, offsets))
     }
 
     // ---------- 全功能长文本并行护城河 ----------
@@ -2302,7 +3077,7 @@ impl BBPETokenizer {
     //
     // `track` 决定收集粒度：
     //   - `None`             ⟹ 只产出 id（极速裸 ID 路径：不建偏移表、不查字符串）
-    //   - `Some((tok, off))` ⟹ 额外产出 token 字符串与字节偏移
+    //   - `Track::Offsets` / `Track::Full` ⟹ 额外产出字节偏移（后者再带 token 字符串）
     //
     // 偏移继承语义（与合并前三份实现逐条一致）：合并时左侧节点吞噬右侧节点的
     // 结束偏移，即 `off[left].1 = off[right].1`。
@@ -2312,7 +3087,7 @@ impl BBPETokenizer {
         bytes_chunk: &[u8],
         global_offset: usize,
         final_ids: &mut Vec<i32>,
-        track: Option<Track<'_>>,
+        mut track: Track<'_>,
         cancel: CancelCheck<'_>,
     ) {
         // 取消后不再产出新 token：外层见到 Err 会整体丢弃本轮结果。
@@ -2326,31 +3101,21 @@ impl BBPETokenizer {
             1 => {
                 let id = bytes_chunk[0] as i32;
                 final_ids.push(id);
-                if let Some((tok, off)) = track {
-                    tok.push(self.token_string(id));
-                    off.push((global_offset, global_offset + 1));
-                }
+                track.push(self, id, (global_offset, global_offset + 1));
                 return;
             }
             2 => {
                 let (a, b) = (bytes_chunk[0] as i32, bytes_chunk[1] as i32);
-                match self.state.merge_lookup(a, b) {
+                match merge_lookup_fast(&self.state, &self.byte_pair, a, b, false) {
                     Some(merged) => {
                         final_ids.push(merged);
-                        if let Some((tok, off)) = track {
-                            tok.push(self.token_string(merged));
-                            off.push((global_offset, global_offset + 2));
-                        }
+                        track.push(self, merged, (global_offset, global_offset + 2));
                     }
                     None => {
                         final_ids.push(a);
                         final_ids.push(b);
-                        if let Some((tok, off)) = track {
-                            tok.push(self.token_string(a));
-                            tok.push(self.token_string(b));
-                            off.push((global_offset, global_offset + 1));
-                            off.push((global_offset + 1, global_offset + 2));
-                        }
+                        track.push(self, a, (global_offset, global_offset + 1));
+                        track.push(self, b, (global_offset + 1, global_offset + 2));
                     }
                 }
                 return;
@@ -2359,7 +3124,9 @@ impl BBPETokenizer {
         }
 
         // 常规路径：先查 chunk 缓存（仅裸 ID 路径），未命中再借用工作区合并
-        let use_memo = track.is_none() && bytes_chunk.len() <= MEMO_MAX_CHUNK;
+        let use_memo = track.is_none()
+            && bytes_chunk.len() <= MEMO_MAX_CHUNK
+            && !crate::bench_variant::s21_memo_disabled();
         if use_memo {
             let diag = memo_diag_enabled();
             let legacy = crate::bench_variant::i4_eviction_legacy();
@@ -2420,18 +3187,21 @@ impl BBPETokenizer {
             }
         }
 
+        // §21 单 token 直命中排在 memo 之后、写入之前。命中直接返回；
+        // 即使重复调用，此路径也不会为该 chunk 填充 memo。
+        if bytes_chunk.len() <= self.single_hit_max_len {
+            if let Some(&id) = self.single_hit.get(bytes_chunk) {
+                final_ids.push(id);
+                track.push(self, id, (global_offset, global_offset + bytes_chunk.len()));
+                if memo_diag_enabled() {
+                    diag_add(&DIAG_SINGLE_HITS, 1);
+                }
+                return;
+            }
+        }
+
         let start = final_ids.len();
-        BPE_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            self.bpe_merge_core_inner(
-                &mut guard,
-                bytes_chunk,
-                global_offset,
-                final_ids,
-                track,
-                cancel,
-            );
-        });
+        self.bpe_merge_core_inner_scratch(bytes_chunk, global_offset, final_ids, track, cancel);
 
         // 取消时丢弃本 chunk 的残留产出（长度回退），避免把半截 chunk 写进结果。
         if cancelled(cancel) {
@@ -2448,13 +3218,24 @@ impl BBPETokenizer {
                 if memo.owner != self.memo_owner {
                     // 换了模型：旧缓存作废，避免把别的词表结果当命中
                     if diag
-                        && !(memo.map.is_empty() && memo.young.is_empty() && memo.old.is_empty())
+                        && !(memo.map.is_empty()
+                            && memo.young.is_empty()
+                            && memo.young_c.is_empty()
+                            && memo.old.is_empty())
                     {
-                        MEMO_OWNER_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        MEMO_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+                        let bytes = memo.young_bytes
+                            + memo.old_bytes
+                            + memo
+                                .map
+                                .iter()
+                                .map(|(k, v)| memo_entry_bytes(k, v))
+                                .sum::<usize>();
+                        MEMO_OWNER_RESETS.fetch_add(1, AtomicOrdering::Relaxed);
+                        MEMO_BYTES.fetch_sub(bytes as i64, AtomicOrdering::Relaxed);
                     }
                     memo.map.clear();
                     memo.young.clear();
+                    memo.young_c.clear();
                     memo.old.clear();
                     memo.young_bytes = 0;
                     memo.old_bytes = 0;
@@ -2479,7 +3260,8 @@ impl BBPETokenizer {
                 // young 半预算、old 一倍预算：实测 young 放大到一倍预算并不减少重复插入
                 // （插入量是淘汰策略的固有成本，与 young 大小无关），且吞吐更差。
                 let young_cap = budget / 2;
-                if memo.young_bytes + kb > young_cap {
+                let eviction_c = crate::bench_variant::i4_eviction_c();
+                if !eviction_c && memo.young_bytes + kb > young_cap {
                     if diag {
                         MEMO_DROPS_FULL.fetch_add(
                             memo.young.len() as u64,
@@ -2494,7 +3276,7 @@ impl BBPETokenizer {
                     memo.young_bytes = 0;
                 }
                 // 已在 old 的不再进 young（命中路径会处理）
-                if crate::bench_variant::i4_eviction_c() {
+                if eviction_c {
                     if memo.young_bytes + kb > young_cap {
                         let mut rng = memo.rng;
                         // 随机逐条淘汰：只淘汰到腾出空间为止，不整代清空。
@@ -2506,11 +3288,11 @@ impl BBPETokenizer {
                             let pick = (rng >> 33) as usize % memo.young_c.len();
                             let key: Box<[u8]> = memo.young_c.keys().nth(pick).unwrap().clone();
                             if let Some((v, _)) = memo.young_c.remove(&key) {
-                                memo.young_bytes =
-                                    memo.young_bytes.saturating_sub(memo_entry_bytes(&key, &v));
+                                let dropped = memo_entry_bytes(&key, &v);
+                                memo.young_bytes = memo.young_bytes.saturating_sub(dropped);
                                 if diag {
-                                    MEMO_DROPS_FULL
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    MEMO_DROPS_FULL.fetch_add(1, AtomicOrdering::Relaxed);
+                                    MEMO_BYTES.fetch_sub(dropped as i64, AtomicOrdering::Relaxed);
                                 }
                             }
                         }
@@ -2550,6 +3332,35 @@ impl BBPETokenizer {
     }
 
     /// BPE 合并主体。`scratch` 由调用方提供并复用（热路径零分配）。
+    ///
+    /// 借用线程局部工作区并调用 [`Self::bpe_merge_core_inner`]（唯一借用点）。
+    #[inline(always)]
+    fn bpe_merge_core_inner_scratch(
+        &self,
+        bytes_chunk: &[u8],
+        global_offset: usize,
+        final_ids: &mut Vec<i32>,
+        track: Track<'_>,
+        cancel: CancelCheck<'_>,
+    ) {
+        BPE_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            self.bpe_merge_core_inner(
+                &mut guard,
+                bytes_chunk,
+                global_offset,
+                final_ids,
+                track,
+                cancel,
+            );
+        });
+    }
+
+    /// §21 复核后的结构：扫描初始候选后把合并循环交给 [`Self::bpe_merge_loop`]。
+    /// 工作区与堆项布局由 A/B 开关选择：
+    ///
+    /// - `BBPE_VARIANT_S21_MERGE_ITEM=A`：24 B 堆项（复核前布局）；
+    /// - `BBPE_VARIANT_S21_SHORT_CHUNK=A`：短 chunk 也用线程局部的通用工作区。
     #[inline(always)]
     fn bpe_merge_core_inner(
         &self,
@@ -2557,73 +3368,199 @@ impl BBPETokenizer {
         bytes_chunk: &[u8],
         global_offset: usize,
         final_ids: &mut Vec<i32>,
-        mut track: Option<Track<'_>>,
+        track: Track<'_>,
         cancel: CancelCheck<'_>,
     ) {
-        // 合并循环内的检查间隔：每 CANCEL_CHECK_MERGES 次成功合并读一次标志。
-        let mut merges_since_check: usize = 0;
+        let len = bytes_chunk.len();
+        let diag = memo_diag_enabled();
+        if diag {
+            diag_add(&DIAG_CHUNKS, 1);
+            diag_add(&DIAG_CHUNK_BYTES, len as u64);
+            if len <= SHORT_CHUNK_MAX {
+                diag_add(&DIAG_SHORT64, 1);
+            }
+        }
+
+        let use_legacy_offsets = crate::bench_variant::i3a_offsets_legacy();
+        let path = merge_path(
+            len,
+            !crate::bench_variant::s21_short_chunk_legacy(),
+            crate::bench_variant::s21_merge_item_wide_legacy(),
+            self.has_negative_merge,
+        );
+        let wide = path == MergePath::VecWide;
+        #[cfg(test)]
+        MATCH_PATH_TAKEN.with(|c| {
+            c.set(
+                c.get()
+                    + match path {
+                        MergePath::Stack => 1,
+                        MergePath::VecCompact => 1 << 8,
+                        MergePath::VecWide => 1 << 16,
+                    },
+            )
+        });
+
+        if path == MergePath::Stack {
+            let mut ws = StackWork {
+                ids: [0; SHORT_CHUNK_MAX],
+                prev: [0; SHORT_CHUNK_MAX],
+                next: [0; SHORT_CHUNK_MAX],
+                deleted: [false; SHORT_CHUNK_MAX],
+                heap: SmallHeap::new(),
+            };
+            self.bpe_merge_loop(
+                &mut ws,
+                bytes_chunk,
+                global_offset,
+                final_ids,
+                track,
+                cancel,
+                None,
+                diag,
+            );
+            return;
+        }
+
+        // `scratch` 由调用方持有借用（`BPE_SCRATCH.with`）；这里只拆分它的字段。
         let BpeScratch {
             ids,
             prev,
             next,
             deleted,
             heap,
+            heap_wide,
             legacy_offsets,
+            ..
         } = scratch;
-        let use_legacy_offsets = crate::bench_variant::i3a_offsets_legacy();
-        let mut legacy_offsets = if use_legacy_offsets {
+        let legacy_offsets = if use_legacy_offsets {
             Some(legacy_offsets)
         } else {
             None
         };
+        if wide {
+            let mut ws = VecWork {
+                ids,
+                prev,
+                next,
+                deleted,
+                heap: heap_wide,
+            };
+            self.bpe_merge_loop(
+                &mut ws,
+                bytes_chunk,
+                global_offset,
+                final_ids,
+                track,
+                cancel,
+                legacy_offsets,
+                diag,
+            );
+        } else {
+            let mut ws = VecWork {
+                ids,
+                prev,
+                next,
+                deleted,
+                heap,
+            };
+            self.bpe_merge_loop(
+                &mut ws,
+                bytes_chunk,
+                global_offset,
+                final_ids,
+                track,
+                cancel,
+                legacy_offsets,
+                diag,
+            );
+        }
+    }
 
-        ids.clear();
-        ids.extend(bytes_chunk.iter().map(|&b| b as i32));
-        let len = ids.len();
-
-        // I3a：不再维护逐字节偏移数组。由归纳法：初始节点 i 覆盖 [i, i+1)；
-        // 合并只保留左节点并令 next[left] = next[right]，故合并后左节点恰好覆盖
-        // [left, next[left])。因此输出时第 i 个存活节点覆盖 [i, next[i])，末节点
-        // next == len。加上 global_offset 即得绝对偏移，无需另存 start。
-        // 64 位下省掉完整路径每个输入字节对应的两个 usize 临时槽。
-        // A 变体恢复旧的逐字节偏移数组以供单变量 A/B。
+    /// 合并循环的唯一实现（[`bpe_merge_core`] 的三个入口与全部 A/B 变体共用）。
+    ///
+    /// 语义与复核前逐条一致：
+    ///   - 候选按 `(rank 越小越先, pos 越小越先)` 出堆；
+    ///   - 有效性只看当前序列值：`ids[left] == id0 && ids[next[left]] == id1`，
+    ///     且两侧均未删除；
+    ///   - 偏移继承：`next[left] = next[right]` 即左节点区间延伸到右节点末尾。
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn bpe_merge_loop<W: MergeWorkspace>(
+        &self,
+        ws: &mut W,
+        bytes_chunk: &[u8],
+        global_offset: usize,
+        final_ids: &mut Vec<i32>,
+        mut track: Track<'_>,
+        cancel: CancelCheck<'_>,
+        mut legacy_offsets: Option<&mut Vec<(usize, usize)>>,
+        diag: bool,
+    ) {
+        // 合并循环内的检查间隔：每 CANCEL_CHECK_MERGES 次成功合并读一次标志。
+        let mut merges_since_check: usize = 0;
+        let len = bytes_chunk.len();
+        ws.fill(bytes_chunk);
         if let Some(off) = legacy_offsets.as_mut() {
             off.clear();
-            if track.is_some() {
+            if !track.is_none() {
                 off.extend((0..len).map(|i| (global_offset + i, global_offset + i + 1)));
             }
         }
-
-        prev.clear();
-        prev.extend((0..len).map(|i| i as isize - 1));
-        next.clear();
-        next.extend((0..len).map(|i| i as isize + 1));
-        deleted.clear();
-        deleted.resize(len, false);
-        heap.clear();
+        let WorkParts {
+            ids,
+            prev,
+            next,
+            deleted,
+            heap,
+        } = ws.parts(len);
 
         // P0-3：初始候选扫描按处理量补检。此前的检查点只在 pop 循环内，而
         // "超长且无候选"的 chunk 根本不进 pop 循环，整段初始化不可中断。
-        let mut init_since_check: usize = 0;
-        for i in 0..len - 1 {
-            init_since_check += 1;
-            if init_since_check >= CANCEL_CHECK_SCAN {
-                init_since_check = 0;
-                if cancelled(cancel) {
-                    return;
+        {
+            let mut init_since_check: usize = 0;
+            let mut pairs = 0u64;
+            let mut byte_pairs = 0u64;
+            let mut init_hits = 0u64;
+            for i in 0..len - 1 {
+                init_since_check += 1;
+                if init_since_check >= CANCEL_CHECK_SCAN {
+                    init_since_check = 0;
+                    if cancelled(cancel) {
+                        return;
+                    }
+                }
+                let (p0, p1) = (ids[i], ids[i + 1]);
+                if let Some(rank) = merge_lookup_fast(&self.state, &self.byte_pair, p0, p1, diag) {
+                    heap.push_candidate(rank, i, p0, p1);
+                    if diag {
+                        init_hits += 1;
+                    }
+                }
+                if diag {
+                    pairs += 1;
+                    if byte_pair_index(p0, p1).is_some() {
+                        byte_pairs += 1;
+                    }
                 }
             }
-            if let Some(rank) = self.state.merge_lookup(ids[i], ids[i + 1]) {
-                heap.push(MergeItem {
-                    rank,
-                    pos: i,
-                    id0: ids[i],
-                    id1: ids[i + 1],
-                });
+            if diag {
+                diag_add(&DIAG_INIT_PAIRS, pairs);
+                diag_add(&DIAG_BYTE_PAIRS, byte_pairs);
+                diag_add(&DIAG_INIT_HITS, init_hits);
+                diag_add(&DIAG_HEAP_PUSH, init_hits);
+                // §21 I3c 的依据：没有任何候选、逐字节输出的 chunk 占比。
+                if init_hits == 0 {
+                    diag_add(&DIAG_NOCAND_CHUNKS, 1);
+                    diag_add(&DIAG_NOCAND_BYTES, len as u64);
+                }
             }
         }
 
-        while let Some(item) = heap.pop() {
+        while let Some(item) = heap.pop_candidate() {
+            if diag {
+                diag_add(&DIAG_HEAP_POP, 1);
+            }
             // 取消检查点：无 token 时该分支被编译器消除，普通调用零成本。
             if !cfg!(feature = "experiment-no-cancel-checks") && cancel.is_some() {
                 merges_since_check += 1;
@@ -2635,25 +3572,34 @@ impl BBPETokenizer {
                 }
             }
 
-            let left_idx = item.pos;
+            let left_idx = item.pos();
             if deleted[left_idx] {
+                if diag {
+                    diag_add(&DIAG_STALE_POP, 1);
+                }
                 continue;
             }
             let right_idx = next[left_idx] as usize;
             if right_idx >= len || deleted[right_idx] {
+                if diag {
+                    diag_add(&DIAG_STALE_POP, 1);
+                }
                 continue;
             }
-            if ids[left_idx] != item.id0 || ids[right_idx] != item.id1 {
+            if ids[left_idx] != item.id0() || ids[right_idx] != item.id1() {
+                if diag {
+                    diag_add(&DIAG_STALE_POP, 1);
+                }
                 continue;
             }
 
-            ids[left_idx] = item.rank;
+            ids[left_idx] = item.rank();
             deleted[right_idx] = true;
             // I3a：偏移不再需要显式继承 —— 下面的 next[left_idx] = next[right_idx]
             // 本身就让 left 的覆盖区间延伸到 right 的结束位置。
             // A 变体：显式继承旧偏移表的结束位置。
             if let Some(off) = legacy_offsets.as_mut() {
-                if track.is_some() {
+                if !track.is_none() {
                     off[left_idx].1 = off[right_idx].1;
                 }
             }
@@ -2668,13 +3614,13 @@ impl BBPETokenizer {
             if prev_idx >= 0 {
                 let p = prev_idx as usize;
                 if !deleted[p] {
-                    if let Some(rank) = self.state.merge_lookup(ids[p], ids[left_idx]) {
-                        heap.push(MergeItem {
-                            rank,
-                            pos: p,
-                            id0: ids[p],
-                            id1: ids[left_idx],
-                        });
+                    if let Some(rank) =
+                        merge_lookup_fast(&self.state, &self.byte_pair, ids[p], ids[left_idx], diag)
+                    {
+                        heap.push_candidate(rank, p, ids[p], ids[left_idx]);
+                        if diag {
+                            diag_add(&DIAG_HEAP_PUSH, 1);
+                        }
                     }
                 }
             }
@@ -2682,15 +3628,18 @@ impl BBPETokenizer {
             if (new_right_idx as usize) < len {
                 let n = new_right_idx as usize;
                 if !deleted[n] {
-                    if let Some(rank) = self.state.merge_lookup(ids[left_idx], ids[n]) {
-                        heap.push(MergeItem {
-                            rank,
-                            pos: left_idx,
-                            id0: ids[left_idx],
-                            id1: ids[n],
-                        });
+                    if let Some(rank) =
+                        merge_lookup_fast(&self.state, &self.byte_pair, ids[left_idx], ids[n], diag)
+                    {
+                        heap.push_candidate(rank, left_idx, ids[left_idx], ids[n]);
+                        if diag {
+                            diag_add(&DIAG_HEAP_PUSH, 1);
+                        }
                     }
                 }
+            }
+            if diag {
+                diag_add(&DIAG_MERGES, 1);
             }
         }
 
@@ -2698,6 +3647,7 @@ impl BBPETokenizer {
         // 返回时 final_ids 只包含已完整写出的 token；外层 `bpe_merge_core` 见到
         // 取消位会 truncate 到本 chunk 起点，不会交付半截结果。
         let mut out_since_check: usize = 0;
+        let mut out_tokens = 0u64;
         let mut curr = 0isize;
         while curr < len as isize {
             out_since_check += 1;
@@ -2710,18 +3660,23 @@ impl BBPETokenizer {
             if !deleted[curr as usize] {
                 let id = ids[curr as usize];
                 final_ids.push(id);
-                if let Some((tok, off)) = track.as_mut() {
-                    tok.push(self.token_string(id));
-                    if let Some(lo) = legacy_offsets.as_ref() {
-                        off.push(lo[curr as usize]);
-                    } else {
-                        // I3a：存活节点 curr 覆盖 [curr, next[curr])，加 global_offset。
-                        let start = global_offset + curr as usize;
-                        off.push((start, global_offset + next[curr as usize] as usize));
-                    }
+                out_tokens += 1;
+                if let Some(lo) = legacy_offsets.as_ref() {
+                    track.push(self, id, lo[curr as usize]);
+                } else {
+                    // I3a：存活节点 curr 覆盖 [curr, next[curr])，加 global_offset。
+                    let start = global_offset + curr as usize;
+                    track.push(
+                        self,
+                        id,
+                        (start, global_offset + next[curr as usize] as usize),
+                    );
                 }
             }
             curr = next[curr as usize];
+        }
+        if diag {
+            diag_add(&DIAG_OUT_TOKENS, out_tokens);
         }
     }
 
@@ -2763,7 +3718,7 @@ impl BBPETokenizer {
             bytes_chunk,
             global_offset,
             final_ids,
-            Some((final_tokens, final_offsets)),
+            Track::Full(final_tokens, final_offsets),
             cancel,
         );
     }
@@ -2788,7 +3743,7 @@ impl BBPETokenizer {
         cancel: CancelCheck<'_>,
     ) {
         // m2：track = None ⟹ 只产出 id，不建偏移表、不查字符串
-        self.bpe_merge_core(bytes_chunk, 0, final_ids, None, cancel);
+        self.bpe_merge_core(bytes_chunk, 0, final_ids, Track::None, cancel);
     }
 
     // ---------- 串行 encode 的普通文本分片入口 ----------
@@ -2821,7 +3776,7 @@ impl BBPETokenizer {
                     bytes_chunk,
                     chunk_global_start,
                     final_ids,
-                    Some((final_tokens, final_offsets)),
+                    Track::Full(final_tokens, final_offsets),
                     cancel,
                 );
             },
@@ -3049,6 +4004,735 @@ impl BBPETokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- §21：合并核心与参考 BPE 的对拍 ----------
+
+    /// 确定性伪随机模型：从 256 个字节出发随机合并（新 id 递增，即 rank 递增，
+    /// 与训练器一致）。约一半的操作数取基础字节，保证存在"字节对"与"合并产物
+    /// 参与"两类候选；同一对只合并一次。
+    fn s21_test_model(seed: u64, merges: usize) -> BBPETokenizer {
+        s21_test_model_with_chunk_limit(seed, merges, 37)
+    }
+
+    /// 同 [`s21_test_model`]，但显式指定切块上限（0 = 不切分，整串是一个 chunk）。
+    fn s21_test_model_with_chunk_limit(
+        seed: u64,
+        merges: usize,
+        max_chunk_bytes: usize,
+    ) -> BBPETokenizer {
+        let mut rng = seed | 1;
+        let mut next = |n: u64| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) % n.max(1)
+        };
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        let mut rules: HashMap<(i32, i32), i32> = HashMap::new();
+        let mut id = 256;
+        while rules.len() < merges {
+            let mut pick = || {
+                if next(2) == 0 {
+                    next(256) as i32
+                } else {
+                    next(id as u64) as i32
+                }
+            };
+            let (p0, p1) = (pick(), pick());
+            if rules.contains_key(&(p0, p1)) {
+                continue;
+            }
+            let mut bytes = vocab[&p0].clone();
+            bytes.extend_from_slice(&vocab[&p1]);
+            if bytes.len() > 64 {
+                continue;
+            }
+            rules.insert((p0, p1), id);
+            vocab.insert(id, bytes);
+            id += 1;
+        }
+        BBPETokenizer::from_state_with_single_hit(
+            BpeState {
+                vocab,
+                merges: rules,
+                merges_fast: FxHashMap::default(),
+                special_tokens: HashMap::new(),
+                pre_tokenizer_pattern: "(?s).+".to_owned(),
+                max_chunk_bytes,
+                meta: None,
+                format_version: Some(FORMAT_VERSION),
+                format: Some(MODEL_FORMAT.to_owned()),
+                legacy_pattern_fallback: false,
+            },
+            true,
+            &AtomicUsize::new(0),
+        )
+        .unwrap()
+    }
+
+    fn s21_expected(tok: &BBPETokenizer, text: &str) -> Vec<i32> {
+        let mut expected = Vec::new();
+        tok.pre_tokenizer_ref()
+            .tokenize_with_checked(text, |bytes, _| {
+                expected.extend(reference_bpe(&tok.state, bytes))
+            })
+            .unwrap();
+        expected
+    }
+
+    #[test]
+    fn s21_merge_core_matches_reference_bpe() {
+        let cjk = "人工智能是计算机科学的一个分支，它企图了解智能的实质。";
+        let english = "The quick brown fox jumps over the lazy dog.  \n\t";
+        let samples = [
+            format!("{cjk}{english}{cjk}"),
+            "a".repeat(500),
+            "ababababab".repeat(40),
+            String::from_utf8_lossy(&(0u8..=255).cycle().take(600).collect::<Vec<u8>>())
+                .into_owned(),
+            "z".repeat(300),
+            String::new(),
+            "😀αβγ—“引号”…".repeat(12),
+        ];
+        for seed in [1u64, 0x9E37_79B9, 0xDEAD_BEEF, 12345] {
+            let tok = s21_test_model(seed, 400);
+            for text in &samples {
+                assert_eq!(
+                    tok.encode_ordinary(text),
+                    s21_expected(&tok, text),
+                    "seed={seed} len={}",
+                    text.len()
+                );
+                // 完整路径：偏移必须首尾相接、覆盖全文，且 id 与裸 ID 路径一致。
+                let e = tok.encode_checked(text, &HashSet::new(), false).unwrap();
+                assert_eq!(e.ids, tok.encode_ordinary(text));
+                assert_eq!(e.offsets.len(), e.ids.len());
+                let mut cursor = 0usize;
+                for &(start, end) in &e.offsets {
+                    assert_eq!(start, cursor);
+                    assert!(end > start);
+                    cursor = end;
+                }
+                assert_eq!(cursor, text.len());
+                assert_eq!(tok.decode(&e.ids).unwrap(), text.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn s21_short_chunk_boundary_and_merge_chains() {
+        // 63 / 64 / 65 字节：跨越短 chunk 栈工作区的边界；全 `a` 串使合并链最长
+        // （堆内元素数逼近 2(len-1) 的证明上限）。切块上限 37 用于覆盖通用路径的
+        // 多 chunk 场景；真实边界见 `s21_short_chunk_boundary_single_chunk`。
+        let tok = s21_test_model(7, 300);
+        for n in [1usize, 2, 3, 63, 64, 65, 128, 512] {
+            for text in [
+                "a".repeat(n),
+                format!("{}b", "a".repeat(n)),
+                (0..n)
+                    .map(|i| (i % 7 + b'a' as usize) as u8 as char)
+                    .collect::<String>(),
+            ] {
+                assert_eq!(
+                    tok.encode_ordinary(&text),
+                    s21_expected(&tok, &text),
+                    "n={n}"
+                );
+            }
+        }
+    }
+
+    /// 取消 `BBPE_VARIANT_*` 之外的运行期开关对本测试的影响：确认路径计数器。
+    fn s21_paths_taken<R>(f: impl FnOnce() -> R) -> (u64, u64, u64, R) {
+        MATCH_PATH_TAKEN.with(|c| c.set(0));
+        let out = f();
+        let v = MATCH_PATH_TAKEN.with(std::cell::Cell::get);
+        (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, out)
+    }
+
+    #[test]
+    fn s21_merge_path_selector_boundaries() {
+        // 63 / 64 进栈；65 起进通用紧凑工作区。
+        assert_eq!(merge_path(63, true, false, false), MergePath::Stack);
+        assert_eq!(merge_path(64, true, false, false), MergePath::Stack);
+        assert_eq!(merge_path(65, true, false, false), MergePath::VecCompact);
+        assert_eq!(
+            merge_path(1 << 20, true, false, false),
+            MergePath::VecCompact
+        );
+        // 开关与破损模型回退到宽堆。
+        assert_eq!(merge_path(8, false, false, false), MergePath::VecCompact);
+        assert_eq!(merge_path(8, true, true, false), MergePath::VecWide);
+        assert_eq!(merge_path(8, true, false, true), MergePath::VecWide);
+        assert_eq!(merge_path(1 << 20, true, false, true), MergePath::VecWide);
+        // 位置超出 u32 的 chunk 不能进紧凑堆项（`pos as u32` 会截断）。
+        assert_eq!(
+            merge_path(u32::MAX as usize, true, false, false),
+            MergePath::VecCompact
+        );
+        assert_eq!(
+            merge_path(u32::MAX as usize + 1, true, false, false),
+            MergePath::VecWide
+        );
+        assert_eq!(
+            merge_path(usize::MAX, true, false, false),
+            MergePath::VecWide
+        );
+    }
+
+    /// 真实边界（§21.6 P0-1）：切块上限为 0（整串一个 chunk），断言输入**没有**被
+    /// memo 或直命中表短路，63 / 64 B 实际进入栈路径、65 B 进入通用路径；逐 ID、
+    /// 逐偏移与独立参考一致，并在合并中途取消后重试得到完整结果。
+    #[test]
+    #[cfg(not(feature = "experiment-no-cancel-checks"))]
+    fn s21_short_chunk_boundary_single_chunk() {
+        // 模型带重复 / 重叠 / 会产生过期候选的规则：(a,a)→X、(X,a)→Y、(b,a)→Z、(a,b)→W。
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        vocab.insert(256, b"aa".to_vec());
+        vocab.insert(257, b"aaa".to_vec());
+        vocab.insert(258, b"ba".to_vec());
+        vocab.insert(259, b"ab".to_vec());
+        let build = |max_chunk: usize, special: HashMap<String, i32>| {
+            let mut vocab = vocab.clone();
+            let mut special_tokens = HashMap::new();
+            if !special.is_empty() {
+                vocab.insert(300, b"<S>".to_vec());
+                special_tokens.insert("<S>".to_owned(), 300);
+            }
+            BBPETokenizer::from_state_with_single_hit(
+                BpeState {
+                    vocab,
+                    merges: HashMap::from([
+                        ((97, 97), 256),
+                        ((256, 97), 257),
+                        ((98, 97), 258),
+                        ((97, 98), 259),
+                    ]),
+                    merges_fast: FxHashMap::default(),
+                    special_tokens,
+                    pre_tokenizer_pattern: "(?s).+".to_owned(),
+                    max_chunk_bytes: max_chunk,
+                    meta: None,
+                    format_version: Some(FORMAT_VERSION),
+                    format: Some(MODEL_FORMAT.to_owned()),
+                    legacy_pattern_fallback: false,
+                },
+                true,
+                &AtomicUsize::new(0),
+            )
+            .unwrap()
+        };
+        let tok = build(0, HashMap::new());
+        for n in [62usize, 63, 64, 65, 66, 200] {
+            // 三种形态：最长合并链、相邻位置竞争（abab…）、过期候选（a…ab…）。
+            let mut ab = "ab".repeat(n / 2);
+            if n % 2 == 1 {
+                ab.push('a');
+            }
+            for text in [
+                "a".repeat(n),
+                ab.clone(),
+                format!(
+                    "{}b{}",
+                    "a".repeat(n / 2),
+                    "a".repeat(n.saturating_sub(n / 2 + 1))
+                ),
+                format!("ba{}b", "a".repeat(n - 3)),
+            ] {
+                let bytes = text.as_bytes();
+                assert_eq!(bytes.len(), n);
+                // 只有一个 chunk，且没有任何短路。
+                let mut chunks = 0;
+                tok.pre_tokenizer_ref()
+                    .tokenize_with_checked(&text, |_, _| chunks += 1)
+                    .unwrap();
+                assert_eq!(chunks, 1, "n={n} 必须是单个 chunk");
+                assert!(
+                    n > 32 || !tok.single_hit.contains_key(bytes),
+                    "n={n} 不应被直命中短路"
+                );
+                let expected_stack = n <= SHORT_CHUNK_MAX;
+                let (stack, compact, wide, ids) = s21_paths_taken(|| tok.encode_ordinary(&text));
+                assert_eq!(
+                    (stack, compact, wide),
+                    (expected_stack as u64, (!expected_stack) as u64, 0),
+                    "n={n}"
+                );
+                assert_eq!(ids, s21_expected(&tok, &text), "n={n}");
+                let e = tok.encode_checked(&text, &HashSet::new(), false).unwrap();
+                assert_eq!(e.ids, ids);
+                let mut cursor = 0;
+                for &(start, end) in &e.offsets {
+                    assert_eq!(start, cursor);
+                    assert!(end > start);
+                    cursor = end;
+                }
+                assert_eq!(cursor, n);
+            }
+        }
+        // 中途取消：丢弃部分产出并报错；去掉取消后重试得到完整结果。
+        let text = "ab".repeat(33); // 66 B，通用路径
+        let expected = tok.encode_ordinary(&text);
+        let token = Arc::new(CancelToken::new());
+        let count = cancel_after_checks(token.clone(), 3);
+        let result = tok.encode_ordinary_checked_cancel(&text, Some(&token));
+        CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(count.get() >= 3);
+        assert!(matches!(
+            result,
+            Err(BbpeError::InferenceCancelled(CancelReason::User))
+        ));
+        assert_eq!(tok.encode_ordinary(&text), expected);
+        let text = "a".repeat(64); // 64 B，栈路径
+        let expected = tok.encode_ordinary(&text);
+        let token = Arc::new(CancelToken::new());
+        let count = cancel_after_checks(token.clone(), 2);
+        let result = tok.encode_ordinary_checked_cancel(&text, Some(&token));
+        CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(count.get() >= 2);
+        assert!(matches!(
+            result,
+            Err(BbpeError::InferenceCancelled(CancelReason::User))
+        ));
+        assert_eq!(tok.encode_ordinary(&text), expected);
+
+        // 直命中表与 special：带 special 的模型里 special 项不进表，普通项照常。
+        let tok = build(0, [("<S>".to_owned(), 300)].into_iter().collect());
+        assert!(!tok.single_hit.contains_key(b"<S>".as_slice()));
+        assert_eq!(tok.single_hit.get(b"aaa".as_slice()), Some(&257));
+        assert_eq!(tok.encode_ordinary("<S>"), vec![60, 83, 62]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "experiment-no-cancel-checks"))]
+    fn s21_cancelled_vec_heap_is_cleared_on_same_thread_retry() {
+        for wide in [false, true] {
+            let mut state = cancel_fixture().state().clone();
+            state.max_chunk_bytes = 0;
+            if wide {
+                state.merges.insert((98, 98), -1);
+            }
+            let tok = BBPETokenizer::from_state(state.clone()).unwrap();
+            let other = BBPETokenizer::from_state(state).unwrap();
+            let text = "a".repeat(2 * CANCEL_CHECK_SCAN);
+            let tail = "z".repeat(SHORT_CHUNK_MAX + 1);
+            let allowed = HashSet::new();
+            for (checkpoint, retry_tok) in [(5, &tok), (6, &other)] {
+                let retry_text = tail.as_str();
+                let token = Arc::new(CancelToken::new());
+                let count = cancel_after_checks(token.clone(), checkpoint);
+                let (stack, compact, wide_calls, result) =
+                    s21_paths_taken(|| tok.encode_ordinary_checked_cancel(&text, Some(&token)));
+                CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+                assert!(count.get() >= checkpoint);
+                assert_eq!(
+                    (stack, compact, wide_calls),
+                    (0, u64::from(!wide), u64::from(wide))
+                );
+                assert!(matches!(
+                    result,
+                    Err(BbpeError::InferenceCancelled(CancelReason::User))
+                ));
+                BPE_SCRATCH.with(|scratch| {
+                    let scratch = scratch.borrow();
+                    let pending = if wide {
+                        scratch.heap_wide.len()
+                    } else {
+                        scratch.heap.len()
+                    };
+                    assert!(pending > SHORT_CHUNK_MAX);
+                    if checkpoint == 5 {
+                        assert_eq!(pending, CANCEL_CHECK_SCAN - 1);
+                    } else {
+                        assert!(scratch.deleted.iter().any(|&d| d));
+                    }
+                });
+
+                let encoded = retry_tok
+                    .encode_checked(retry_text, &allowed, false)
+                    .unwrap();
+                assert_eq!(encoded.ids, vec![122; retry_text.len()]);
+                assert_eq!(encoded.tokens, vec!["z"; retry_text.len()]);
+                assert_eq!(
+                    encoded.offsets,
+                    (0..retry_text.len())
+                        .map(|i| (i, i + 1))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    tok.encode_ordinary_checked(&text).unwrap(),
+                    vec![256; text.len() / 2]
+                );
+            }
+        }
+    }
+
+    /// §21.6 P0-2：`validate=false` 下含负合并产物的模型必须保持复核前的带符号语义，
+    /// 不得把负值当作"无规则"哨兵，也不得按无符号 rank 重排。
+    #[test]
+    fn s21_negative_merge_product_keeps_signed_semantics() {
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        vocab.insert(256, b"ab".to_vec());
+        vocab.insert(257, b"ba".to_vec());
+        let mut state = BpeState {
+            vocab,
+            merges: HashMap::from([((97, 98), 256), ((98, 97), -3), ((99, 100), i32::MAX)]),
+            merges_fast: FxHashMap::default(),
+            special_tokens: HashMap::new(),
+            pre_tokenizer_pattern: "(?s).+".to_owned(),
+            max_chunk_bytes: 0,
+            meta: None,
+            format_version: Some(FORMAT_VERSION),
+            format: Some(MODEL_FORMAT.to_owned()),
+            legacy_pattern_fallback: false,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "bbpe_s21_negative_merge_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("model.json");
+        let path_str = path.to_str().unwrap();
+        let mut cases = Vec::new();
+        for negative in [-3, -1, i32::MIN] {
+            state.merges.insert((98, 97), negative);
+            state.save(path_str).unwrap();
+            let tok = BBPETokenizer::load_with_options(
+                path_str,
+                LoadOptions {
+                    validate: false,
+                    ..LoadOptions::default()
+                },
+            )
+            .unwrap();
+            cases.push((negative, tok));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+
+        for (negative, tok) in cases {
+            assert!(tok.has_negative_merge);
+            assert!(tok.single_hit.is_empty(), "含负产物时直命中表必须跳过");
+            for (text, expected, offsets) in [
+                ("ba", vec![negative], vec![(0, 2)]),
+                ("aba", vec![97, negative], vec![(0, 1), (1, 3)]),
+                ("abba", vec![256, negative], vec![(0, 2), (2, 4)]),
+                ("baab", vec![negative, 256], vec![(0, 2), (2, 4)]),
+                ("bb", vec![98, 98], vec![(0, 1), (1, 2)]),
+                ("cd", vec![i32::MAX], vec![(0, 2)]),
+            ] {
+                let (stack, compact, wide, ids) = s21_paths_taken(|| tok.encode_ordinary(text));
+                assert_eq!(
+                    (stack, compact, wide),
+                    (0, 0, u64::from(text.len() > 2)),
+                    "{text}"
+                );
+                assert_eq!(ids, s21_expected(&tok, text), "{text}, {negative}");
+                assert_eq!(ids, expected, "{text}, {negative}");
+                let encoded = tok.encode_checked(text, &HashSet::new(), false).unwrap();
+                assert_eq!(encoded.ids, expected, "{text}, {negative}");
+                assert_eq!(encoded.offsets, offsets, "{text}, {negative}");
+            }
+        }
+    }
+
+    /// §21.6 P1-3：直命中建表的资源边界。
+    #[test]
+    fn s21_single_hit_build_respects_resource_limits() {
+        // 长词表项（> 64 B）不参与验证，也不进表；超预算的模型整表跳过，但加载成功、
+        // 编码结果与参考一致。
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        vocab.insert(256, b"ab".to_vec());
+        vocab.insert(257, b"abc".to_vec());
+        vocab.insert(258, vec![b'a'; 512]);
+        let long_word = BpeState {
+            vocab,
+            merges: HashMap::from([((97, 98), 256), ((256, 99), 257)]),
+            merges_fast: FxHashMap::default(),
+            special_tokens: HashMap::new(),
+            pre_tokenizer_pattern: "(?s).+".to_owned(),
+            max_chunk_bytes: 0,
+            meta: None,
+            format_version: Some(FORMAT_VERSION),
+            format: Some(MODEL_FORMAT.to_owned()),
+            legacy_pattern_fallback: false,
+        };
+        let entries = single_hit_plan(&long_word, &HashSet::new()).unwrap();
+        assert_eq!(entries, [(257, b"abc".as_slice())]);
+        let workers_in_use = AtomicUsize::new(0);
+        let tok =
+            BBPETokenizer::from_state_with_single_hit(long_word.clone(), true, &workers_in_use)
+                .unwrap();
+        assert_eq!(tok.single_hit.len(), 1);
+        assert_eq!(tok.single_hit.get(b"abc".as_slice()), Some(&257));
+        assert_eq!(tok.encode_ordinary("ab"), [256]);
+        assert!(tok.single_hit_max_len <= SINGLE_HIT_MAX_TOKEN_BYTES);
+
+        let mut special_only = long_word.clone();
+        special_only.vocab.retain(|&id, _| id < 256);
+        special_only.merges.clear();
+        for n in 0..8_000 {
+            let name = format!("<S{n:05}>");
+            special_only.vocab.insert(n + 256, name.as_bytes().to_vec());
+            special_only.special_tokens.insert(name, n + 256);
+        }
+        let special_ids = special_only.special_tokens.values().copied().collect();
+        assert!(
+            single_hit_plan(&special_only, &special_ids)
+                .unwrap()
+                .is_empty()
+        );
+        let special_tok = BBPETokenizer::from_state(special_only).unwrap();
+        assert!(special_tok.single_hit.is_empty());
+        assert_eq!(
+            special_tok
+                .encode_checked("<S00000>", &HashSet::new(), true)
+                .unwrap()
+                .ids,
+            [256]
+        );
+
+        // Σn² 超预算：每项 64 B，数量刚好越过 2^26 / 64² = 16,384 项。
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        let too_many = (SINGLE_HIT_MAX_WORK / (64u64 * 64)) as usize + 1;
+        for k in 0..too_many {
+            vocab.insert(256 + k as i32, vec![b'a' + (k % 26) as u8; 64]);
+        }
+        let over = BpeState {
+            vocab,
+            merges: HashMap::from([((97, 97), 256)]),
+            merges_fast: FxHashMap::default(),
+            special_tokens: HashMap::new(),
+            pre_tokenizer_pattern: "(?s).+".to_owned(),
+            max_chunk_bytes: 0,
+            meta: None,
+            format_version: Some(FORMAT_VERSION),
+            format: Some(MODEL_FORMAT.to_owned()),
+            legacy_pattern_fallback: false,
+        };
+        assert!(
+            single_hit_plan(&over, &HashSet::new()).is_none(),
+            "超预算必须返回 None"
+        );
+        let tok = BBPETokenizer::from_state_with_single_hit(over, true, &workers_in_use).unwrap();
+        assert_eq!(workers_in_use.load(AtomicOrdering::Relaxed), 0);
+        assert!(tok.single_hit.is_empty());
+        assert_eq!(tok.single_hit_max_len, 0);
+        let text = "x".repeat(70);
+        assert_eq!(tok.encode_ordinary(&text), s21_expected(&tok, &text));
+    }
+
+    /// §21.6 P1-3：`cut_to_merges` / `replace_state` 与并发加载都重建表，结果与参考一致。
+    #[test]
+    fn s21_single_hit_rebuilds_across_derived_tokenizers_and_concurrent_loads() {
+        let base = s21_test_model_with_chunk_limit(3, 400, 0);
+        let text = "abab 人工智能 test测试 model";
+        assert!(!base.single_hit.is_empty());
+        let cut = base.cut_to_merges(50).unwrap();
+        assert!(cut.single_hit.len() <= base.single_hit.len());
+        assert_eq!(cut.encode_ordinary(text), s21_expected(&cut, text));
+        let mut replaced = s21_test_model_with_chunk_limit(9, 10, 0);
+        replaced.replace_state(base.state().clone()).unwrap();
+        assert_eq!(replaced.encode_ordinary(text), base.encode_ordinary(text));
+
+        let state = base.state().clone();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let t = BBPETokenizer::from_state(state).unwrap();
+                    t.encode_ordinary(text)
+                })
+            })
+            .collect();
+        let expected = base.encode_ordinary(text);
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn s21_single_hit_skips_build_with_no_capacity_or_when_disabled() {
+        let mut state = cancel_fixture().state().clone();
+        state.vocab.insert(258, b"aaa".to_vec());
+        state.merges.insert((256, 97), 258);
+        let quota = AtomicUsize::new(0);
+        let disabled =
+            BBPETokenizer::from_state_with_single_hit(state.clone(), false, &quota).unwrap();
+        assert!(disabled.single_hit.is_empty());
+        let mut invalid = state.clone();
+        invalid.pre_tokenizer_pattern = "[".to_owned();
+        assert!(BBPETokenizer::from_state_with_single_hit(invalid, true, &quota).is_err());
+        assert_eq!(quota.load(AtomicOrdering::Relaxed), 0);
+
+        let permit = SingleHitPermit::try_acquire(&quota, usize::MAX).unwrap();
+        assert_eq!(permit.workers, SINGLE_HIT_MAX_WORKERS);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let tok =
+                            BBPETokenizer::from_state_with_single_hit(state.clone(), true, &quota)
+                                .unwrap();
+                        assert!(tok.single_hit.is_empty());
+                        assert_eq!(tok.encode_ordinary_checked("aaa").unwrap(), [258]);
+                        assert_eq!(quota.load(AtomicOrdering::Relaxed), SINGLE_HIT_MAX_WORKERS);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        drop(permit);
+        assert_eq!(quota.load(AtomicOrdering::Relaxed), 0);
+        let enabled = BBPETokenizer::from_state_with_single_hit(state, true, &quota).unwrap();
+        assert_eq!(enabled.single_hit.get(b"aaa".as_slice()), Some(&258));
+        assert_eq!(
+            enabled.encode_ordinary("aaa"),
+            disabled.encode_ordinary("aaa")
+        );
+        assert_eq!(quota.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn s21_i4_c_does_not_read_previous_model_entries() {
+        const CHILD: &str = "BBPE_TEST_S21_I4_C_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tokenizer::tests::s21_i4_c_does_not_read_previous_model_entries",
+                ])
+                .env(CHILD, "1")
+                .env("BBPE_VARIANT_I4_EVICTION", "C")
+                .env_remove("BBPE_VARIANT_S21_SINGLE_HIT")
+                .env_remove("BBPE_S21_NO_MEMO")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        assert!(crate::bench_variant::i4_eviction_c());
+        let mut state = cancel_fixture().state().clone();
+        state.vocab.insert(258, b"aaa".to_vec());
+        state.merges.insert((256, 97), 258);
+        let b = BBPETokenizer::from_state(state).unwrap();
+        let a = b.cut_to_merges(0).unwrap();
+        assert_eq!(b.single_hit.get(b"aaa".as_slice()), Some(&258));
+        assert_eq!(a.encode_ordinary("aaa"), [97, 97, 97]);
+        assert_eq!(b.encode_ordinary("aaa"), [258]);
+        CHUNK_MEMO.with(|cell| assert_eq!(cell.borrow().owner, a.memo_owner));
+        assert_eq!(b.encode_ordinary("xyz"), [120, 121, 122]);
+        CHUNK_MEMO.with(|cell| {
+            let memo = cell.borrow();
+            assert_eq!(memo.owner, b.memo_owner);
+            assert_eq!(memo.young_c.len(), 1);
+            assert_eq!(memo.young_bytes, memo_entry_bytes(b"xyz", &[120, 121, 122]));
+        });
+        assert_eq!(b.encode_ordinary("aaa"), [258]);
+    }
+
+    #[test]
+    fn s21_byte_pair_table_equals_hash_index() {
+        let tok = s21_test_model(11, 2000);
+        for p0 in 0..256i32 {
+            for p1 in 0..256i32 {
+                let cell = tok.byte_pair[((p0 << 8) | p1) as usize];
+                let from_table = if cell == BYTE_PAIR_EMPTY {
+                    None
+                } else {
+                    Some(cell)
+                };
+                assert_eq!(
+                    from_table,
+                    tok.state.merges_fast.get(&pack_pair_key(p0, p1)).copied(),
+                    "({p0}, {p1})"
+                );
+            }
+        }
+        // 负数/越界 id 不落表，必须回退哈希路径而不是 panic。
+        assert_eq!(
+            merge_lookup_fast(&tok.state, &tok.byte_pair, -1, 5, false),
+            None
+        );
+        assert_eq!(
+            merge_lookup_fast(&tok.state, &tok.byte_pair, 300, 5, false),
+            None
+        );
+        let ((p0, p1), id) = tok
+            .state
+            .merges
+            .iter()
+            .find(|((a, _), _)| *a >= 256)
+            .map(|(&k, &v)| (k, v))
+            .unwrap();
+        assert_eq!(
+            merge_lookup_fast(&tok.state, &tok.byte_pair, p0, p1, false),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn s21_single_hit_table_is_self_validated() {
+        let tok = s21_test_model(5, 600);
+        assert!(
+            !tok.single_hit.is_empty(),
+            "测试模型应至少有一个可直命中的词表项"
+        );
+        for (bytes, id) in &tok.single_hit {
+            assert_eq!(reference_bpe(&tok.state, bytes), vec![*id]);
+            assert_eq!(bytes.len(), tok.state.vocab[id].len());
+        }
+        // 词表项的字节串若恰为单 token，裸 ID 路径必须原样得到该 id。
+        for (bytes, id) in tok.single_hit.iter().take(200) {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            if text.as_bytes() != &bytes[..] {
+                continue;
+            }
+            assert_eq!(tok.encode_ordinary(&text), vec![*id]);
+        }
+        // 任何输出都不因直命中表而改变：逐 chunk 与参考实现一致。
+        let text = "artificial 智能Tokens, test测试 model";
+        assert_eq!(tok.encode_ordinary(text), s21_expected(&tok, text));
+    }
+
+    #[test]
+    fn s21_single_hit_skips_entries_that_do_not_bpe_to_themselves() {
+        // 手工模型：词表里有 id=300 ↔ "abc"，但合并顺序决定 "abc" 的 BPE 结果不是
+        // 300（(a,b)→256 之后没有 (256,c) 的规则）⟹ 不得进入直命中表。
+        let mut vocab: HashMap<i32, Vec<u8>> = (0..256).map(|id| (id, vec![id as u8])).collect();
+        vocab.insert(256, b"ab".to_vec());
+        vocab.insert(300, b"abc".to_vec());
+        let tok = BBPETokenizer::from_state(BpeState {
+            vocab,
+            merges: HashMap::from([((97, 98), 256)]),
+            merges_fast: FxHashMap::default(),
+            special_tokens: HashMap::new(),
+            pre_tokenizer_pattern: "(?s).+".to_owned(),
+            max_chunk_bytes: crate::pre_tokenizer::DEFAULT_MAX_CHUNK_BYTES,
+            meta: None,
+            format_version: Some(FORMAT_VERSION),
+            format: Some(MODEL_FORMAT.to_owned()),
+            legacy_pattern_fallback: false,
+        })
+        .unwrap();
+        assert_eq!(reference_bpe(&tok.state, b"abc"), vec![256, 99]);
+        assert!(!tok.single_hit.contains_key(b"abc".as_slice()));
+        assert!(tok.single_hit.is_empty());
+        assert_eq!(tok.encode_ordinary("ab"), [256]);
+        assert_eq!(tok.encode_ordinary("abc"), vec![256, 99]);
+    }
 
     #[test]
     fn save_commit_boundary_cancel_before_and_during_commit() {
@@ -3467,7 +5151,7 @@ mod tests {
             text.as_bytes(),
             0,
             &mut actual,
-            None,
+            Track::None,
             Some(&token),
         );
         if cfg!(feature = "experiment-no-cancel-checks") {
@@ -3511,7 +5195,7 @@ mod tests {
                 text.as_bytes(),
                 0,
                 &mut actual,
-                None,
+                Track::None,
                 Some(&token),
             );
             CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
@@ -3547,7 +5231,7 @@ mod tests {
             text.as_bytes(),
             0,
             &mut actual,
-            None,
+            Track::None,
             Some(&token),
         );
         CANCEL_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);

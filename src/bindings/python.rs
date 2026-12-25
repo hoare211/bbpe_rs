@@ -2051,6 +2051,25 @@ impl PyBBPETokenizer {
         text: &str,
         schedule: IdSchedule,
     ) -> PyResult<Vec<i32>> {
+        // §21 短路径：不进执行器的任务本来就没有任何一方能置位取消令牌
+        // （令牌只存在于 `run_inference_interruptible` 的长任务泵循环里），因此
+        // 短输入可以同步执行、直接借用 `&str`，省掉文本复制、模型 `Arc` 克隆与
+        // 令牌分配。进程归属检查与释放 GIL 的语义保持不变。
+        if !crate::bench_variant::s21_py_short_path_legacy()
+            && text.len() < INFERENCE_INTERRUPT_BYTES
+        {
+            crate::inference_runtime::check_process().map_err(PyRuntimeError::new_err)?;
+            let inner = &self.inner;
+            return py.detach(|| {
+                match schedule {
+                    IdSchedule::Serial => inner.encode_ordinary_checked_cancel(text, None),
+                    IdSchedule::Parallel(num_threads) => {
+                        inner.encode_ordinary_parallel_checked_cancel(text, num_threads, None)
+                    }
+                }
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            });
+        }
         let owned_text = text.to_string();
         let inner = self.inner.clone();
         run_inference_interruptible(
@@ -2133,9 +2152,22 @@ impl PyBBPETokenizer {
         text: &str,
         allowed_special: Option<Vec<String>>,
     ) -> PyResult<PyEncoding> {
-        // R6-1：owned 数据 + Arc 模型，供长文本路径搬进 worker。
-        let owned_text = text.to_string();
         let owned_special = allowed_special.unwrap_or_default();
+        if !crate::bench_variant::s21_py_short_path_legacy()
+            && text.len() < INFERENCE_INTERRUPT_BYTES
+        {
+            // §21 短路径：借用文本与模型，但保持进程检查及名单解析的 GIL 语义。
+            crate::inference_runtime::check_process().map_err(PyRuntimeError::new_err)?;
+            let inner = &self.inner;
+            let rust_encoding = py.detach(move || {
+                let (set, allow_all) = resolve_allowed_special(Some(&owned_special));
+                inner
+                    .encode_checked_cancel(text, &set, allow_all, None)
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            })?;
+            return Ok(rust_encoding.into());
+        }
+        let owned_text = text.to_string();
         let inner = self.inner.clone();
         let rust_encoding = run_inference_interruptible(
             py,
@@ -2316,6 +2348,61 @@ impl PyBBPETokenizer {
             },
         )?;
         Ok(BenchCachedIds { ids })
+    }
+
+    /// 归因专用：只返回 ids 与字节偏移，不生成 token 字符串（§21 的
+    /// "调用方只要 ids/offsets" 场景）。输出与 `encode(text)` 的对应字段一致。
+    #[cfg(feature = "bench-attribution")]
+    #[pyo3(signature = (text))]
+    pub fn _bench_encode_offsets(
+        &self,
+        py: Python<'_>,
+        text: &str,
+    ) -> PyResult<(Vec<i32>, Vec<(usize, usize)>)> {
+        let inner = &self.inner;
+        py.detach(|| {
+            inner
+                .encode_ordinary_with_offsets(text, None)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        })
+    }
+
+    /// 归因专用：批量编码拼成一个连续 id 缓冲 + 偏移数组（§21 的
+    /// "flat buffer + offsets" 场景）。调度与错误语义同 `encode_ordinary_batch`。
+    #[cfg(feature = "bench-attribution")]
+    pub fn _bench_encode_batch_buffer(
+        &self,
+        py: Python<'_>,
+        texts: Vec<String>,
+    ) -> PyResult<(TokenBuffer, Vec<usize>)> {
+        let total: usize = texts.iter().map(|t| t.len()).sum();
+        let inner = self.inner.clone();
+        run_inference_interruptible(
+            py,
+            total >= INFERENCE_INTERRUPT_BYTES,
+            self.affinity(),
+            move |cancel| {
+                use rayon::prelude::*;
+                let results: Vec<_> = crate::pool_cache::with_default_pool(|| {
+                    texts
+                        .par_iter()
+                        .map(|t| inner.encode_ordinary_checked_cancel(t, Some(cancel)))
+                        .collect()
+                })
+                .map_err(PyRuntimeError::new_err)?;
+                let mut offsets = Vec::with_capacity(results.len() + 1);
+                let mut flat: Vec<i32> = Vec::with_capacity(total / 3);
+                for (index, result) in results.into_iter().enumerate() {
+                    offsets.push(flat.len());
+                    flat.extend(
+                        result
+                            .map_err(|e| PyRuntimeError::new_err(format!("texts[{index}]: {e}")))?,
+                    );
+                }
+                offsets.push(flat.len());
+                Ok((TokenBuffer::from_vec(flat), offsets))
+            },
+        )
     }
 
     pub fn decode(&self, py: Python<'_>, ids: Vec<i32>) -> PyResult<String> {
@@ -2873,6 +2960,11 @@ fn shutdown_inference_executor() -> bool {
 
 #[pymodule]
 fn bbpe_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    /// 归因专用：进程级分配计数快照 `(次数, 字节)`。
+    #[cfg(feature = "bench-attribution")]
+    m.add_function(pyo3::wrap_pyfunction!(_bench_alloc_counts, m)?)?;
+    #[cfg(feature = "bench-attribution")]
+    m.add_function(pyo3::wrap_pyfunction!(_bench_alloc_reset, m)?)?;
     m.add_class::<PyPatternFlavor>()?;
     m.add_class::<PyTrainerConfig>()?;
     m.add_class::<PyRuntimeConfig>()?;
@@ -2982,4 +3074,18 @@ mod tests {
             assert!(set.contains(name), "{name:?} 应作为字面量 special 放行");
         }
     }
+}
+
+/// 归因专用：自进程启动以来（或上次 `_bench_alloc_reset` 后）的分配次数与字节。
+#[cfg(feature = "bench-attribution")]
+#[pyfunction]
+pub fn _bench_alloc_counts() -> (u64, u64) {
+    crate::bench_alloc::counts()
+}
+
+/// 归因专用：把分配计数清零。
+#[cfg(feature = "bench-attribution")]
+#[pyfunction]
+pub fn _bench_alloc_reset() {
+    crate::bench_alloc::reset();
 }

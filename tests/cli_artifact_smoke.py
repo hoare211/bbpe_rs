@@ -99,7 +99,7 @@ def inspect_wheel(wheel: Path, expected_version: str | None) -> str:
         if expected_version:
             assert version == expected_version, f"版本异常: {version} != {expected_version}"
         assert not fields.get("Requires-Dist"), f"CLI 包不应有依赖: {fields.get('Requires-Dist')}"
-        assert fields.get("Requires-Python") == [">=3.8"], fields.get("Requires-Python")
+        assert fields.get("Requires-Python") == [">=3.9"], fields.get("Requires-Python")
         wheel_meta = archive.read(wheel_names[0]).decode("utf-8")
         assert "Root-Is-Purelib: false" in wheel_meta, wheel_meta
         tags = [line.split(":", 1)[1].strip() for line in wheel_meta.splitlines() if line.startswith("Tag:")]

@@ -20,7 +20,7 @@ import pytest
 try:
     import tomllib
 except ModuleNotFoundError:
-    # Python 3.8–3.10 的测试环境需安装 tomli；不能因缺少解析器静默放行。
+    # Python 3.9–3.10 的测试环境需安装 tomli；不能因缺少解析器静默放行。
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]

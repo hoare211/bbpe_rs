@@ -163,7 +163,13 @@ pub fn t1b_bucket_scan_legacy() -> bool {
 /// 返回当前生效的变体描述，供基准输出记录。
 pub fn describe() -> String {
     format!(
-        "i1_dispatch={} i1_matcher={} t3a_refill={} t1a_dense={} i3a_offsets={} t4_hysteresis={} t2_local={} t3b_agg={} i4_evict={} t4_freeze={} t3c={} i7_pretok={} t2_snap={} t1c_alive={} t1b_bucket={}",
+        concat!(
+            "i1_dispatch={} i1_matcher={} t3a_refill={} t1a_dense={} i3a_offsets={} ",
+            "t4_hysteresis={} t2_local={} t3b_agg={} i4_evict={} t4_freeze={} t3c={} ",
+            "i7_pretok={} t2_snap={} t1c_alive={} t1b_bucket={} ",
+            "i3b_byte_table={} s21_merge_item={} s21_short_chunk={} ",
+            "s21_single_hit={} s21_py_short={}"
+        ),
         on_off(i1_dispatch_legacy()),
         on_off(i1_matcher_legacy()),
         on_off(t3a_refill_legacy()),
@@ -201,11 +207,62 @@ pub fn describe() -> String {
             "B(bitmap)"
         },
         on_off(t1b_bucket_scan_legacy()),
+        on_off(i3b_byte_table_legacy()),
+        on_off(s21_merge_item_wide_legacy()),
+        on_off(s21_short_chunk_legacy()),
+        on_off(s21_single_hit_legacy()),
+        on_off(s21_py_short_path_legacy()),
     )
 }
 
 fn on_off(legacy: bool) -> &'static str {
     if legacy { "A(legacy)" } else { "B(current)" }
+}
+
+// ---------- §21 外部建议复核后保留的对照开关 ----------
+//
+// 约定同上：置 `A` 走复核前的实现，未设置走采纳的实现（默认）。复核中未采纳的
+// 候选（I3c 无候选快退、pair 直接映射缓存）已删除代码，结论与数据见文档 §21.5。
+//
+// | 开关 | 未设置时（默认） | 置 `A` 时 |
+// |---|---|---|
+// | `I3B_BYTE_TABLE` | 基础字节对查 65536 格直接表 | 一律查 `merges_fast` 哈希表 |
+// | `S21_MERGE_ITEM` | 16 B 堆项（4 × u32） | 24 B 堆项（`i32 + usize + i32 + i32`） |
+// | `S21_SHORT_CHUNK` | ≤ 64 字节的 chunk 用栈上工作区 | 一律用线程局部通用工作区 |
+// | `S21_SINGLE_HIT` | 加载期自验证的单 token 直命中表 | 不建表 |
+// | `S21_PY_SHORT` | Python 短文本借用 `&str` 同步执行 | owned 文本 + CancelToken 统一执行器 |
+
+/// I3b：`A` = 基础字节对也查 `merges_fast`（复核前实现）。
+pub fn i3b_byte_table_legacy() -> bool {
+    variant_flag!("BBPE_VARIANT_I3B_BYTE_TABLE")
+}
+
+/// `A` = `MergeItem` 保持 `i32 + usize + i32 + i32`（24 B，复核前布局）。
+pub fn s21_merge_item_wide_legacy() -> bool {
+    variant_flag!("BBPE_VARIANT_S21_MERGE_ITEM")
+}
+
+/// `A` = 短 chunk 也走通用工作区（复核前实现）。
+pub fn s21_short_chunk_legacy() -> bool {
+    variant_flag!("BBPE_VARIANT_S21_SHORT_CHUNK")
+}
+
+/// `A` = 不建"单 token 直命中"表（复核前实现）。
+pub fn s21_single_hit_legacy() -> bool {
+    variant_flag!("BBPE_VARIANT_S21_SINGLE_HIT")
+}
+
+/// `A` = Python 短文本仍走 owned + CancelToken 统一执行器（复核前实现）。
+pub fn s21_py_short_path_legacy() -> bool {
+    variant_flag!("BBPE_VARIANT_S21_PY_SHORT")
+}
+
+/// 置 `BBPE_S21_NO_MEMO=1` 时关闭 chunk memo（仅用于 §21 的纯合并核心微基准：
+/// 让每次迭代都真正执行合并，而不是命中上一轮的缓存）。不是 A/B 开关，
+/// 不改变任何输出。
+pub fn s21_memo_disabled() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    *CELL.get_or_init(|| std::env::var("BBPE_S21_NO_MEMO").as_deref() == Ok("1"))
 }
 
 #[cfg(test)]
@@ -231,6 +288,19 @@ mod tests {
             ("BBPE_VARIANT_T2_SNAP", "B", "t2_snap_legacy"),
             ("BBPE_VARIANT_T1C_ALIVE", "B", "t1c_alive_bitmap_legacy"),
             ("BBPE_VARIANT_T1B_BUCKET", "A", "t1b_bucket_scan_legacy"),
+            ("BBPE_VARIANT_I3B_BYTE_TABLE", "A", "i3b_byte_table_legacy"),
+            (
+                "BBPE_VARIANT_S21_MERGE_ITEM",
+                "A",
+                "s21_merge_item_wide_legacy",
+            ),
+            (
+                "BBPE_VARIANT_S21_SHORT_CHUNK",
+                "A",
+                "s21_short_chunk_legacy",
+            ),
+            ("BBPE_VARIANT_S21_SINGLE_HIT", "A", "s21_single_hit_legacy"),
+            ("BBPE_VARIANT_S21_PY_SHORT", "A", "s21_py_short_path_legacy"),
         ] {
             let exe = std::env::current_exe().unwrap();
             let out = std::process::Command::new(exe)
@@ -271,11 +341,17 @@ mod tests {
             ("t2_snap_legacy", t2_snap_legacy()),
             ("t1c_alive_bitmap_legacy", t1c_alive_bitmap_legacy()),
             ("t1b_bucket_scan_legacy", t1b_bucket_scan_legacy()),
+            ("i3b_byte_table_legacy", i3b_byte_table_legacy()),
+            ("s21_merge_item_wide_legacy", s21_merge_item_wide_legacy()),
+            ("s21_short_chunk_legacy", s21_short_chunk_legacy()),
+            ("s21_single_hit_legacy", s21_single_hit_legacy()),
+            ("s21_py_short_path_legacy", s21_py_short_path_legacy()),
         ];
         // 开关默认值（未设置环境变量时）：除 T4-freeze 外均为 false；T4-freeze 默认 true。
         // 判断"相对默认值是否翻转"，暴露"第一个调用污染其余"的共享缓存问题。
         let defaults = [
             false, false, false, false, false, false, false, true, true, false, true, true, false,
+            false, false, false, false, false,
         ];
         let flipped: Vec<&str> = all
             .iter()
@@ -322,6 +398,11 @@ mod default_env_tests {
             "BBPE_VARIANT_T2_SNAP",
             "BBPE_VARIANT_T1C_ALIVE",
             "BBPE_VARIANT_T1B_BUCKET",
+            "BBPE_VARIANT_I3B_BYTE_TABLE",
+            "BBPE_VARIANT_S21_MERGE_ITEM",
+            "BBPE_VARIANT_S21_SHORT_CHUNK",
+            "BBPE_VARIANT_S21_SINGLE_HIT",
+            "BBPE_VARIANT_S21_PY_SHORT",
         ] {
             cmd.env_remove(k);
         }
@@ -363,13 +444,18 @@ mod default_env_tests {
             ("t4_hysteresis", true),
             ("t2_local", true),
             ("t3b_agg", true),
-            ("i4_evict", false),  // A 固定缓存为默认
-            ("t4_freeze", false), // §19.2 不采纳
-            ("t3c", false),       // §19.4 不设默认
-            ("i7_pretok", true),  // §19.1 采纳
-            ("t2_snap", false),   // §19.3 不采纳
-            ("t1c_alive", false), // §19.5 不采纳
-            ("t1b_bucket", true), // §19.7 采纳
+            ("i4_evict", false),       // A 固定缓存为默认
+            ("t4_freeze", false),      // §19.2 不采纳
+            ("t3c", false),            // §19.4 不设默认
+            ("i7_pretok", true),       // §19.1 采纳
+            ("t2_snap", false),        // §19.3 不采纳
+            ("t1c_alive", false),      // §19.5 不采纳
+            ("t1b_bucket", true),      // §19.7 采纳
+            ("i3b_byte_table", true),  // §21.5 采纳
+            ("s21_merge_item", true),  // §21.5 采纳
+            ("s21_short_chunk", true), // §21.5 采纳
+            ("s21_single_hit", true),  // §21.5 采纳
+            ("s21_py_short", true),    // §21.5 采纳
         ];
         let d = probe(&[("BBPE_PROBE_DESC", "1")]);
         for (label, adopted) in table {
@@ -405,6 +491,11 @@ mod default_env_tests {
             "t2_snap=A(snapshot,default)",
             "t1c_alive=A(rescan,default)",
             "t1b_bucket=B(current)",
+            "i3b_byte_table=B(current)",
+            "s21_merge_item=B(current)",
+            "s21_short_chunk=B(current)",
+            "s21_single_hit=B(current)",
+            "s21_py_short=B(current)",
         ] {
             assert!(d.contains(want), "默认变体缺少 {want}\n实际：{d}");
         }

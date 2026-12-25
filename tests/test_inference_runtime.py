@@ -41,20 +41,25 @@ if pid == 0:
         # Tiny arguments deliberately take the short binding path, even though
         # only one of the three distinct parent runtime kinds was initialized.
         calls = {
-            "encode": lambda: tok.encode("abc"),
-            "encode_parallel": lambda: tok.encode_parallel("abc", num_threads=1),
             "encode_ordinary": lambda: tok.encode_ordinary("abc"),
+            "encode": lambda: tok.encode("abc", allowed_special=["all"]),
+            "encode_parallel": lambda: tok.encode_parallel("abc", num_threads=1),
             "encode_ordinary_parallel": lambda: tok.encode_ordinary_parallel("abc", num_threads=1),
             "encode_ordinary_batch": lambda: tok.encode_ordinary_batch(["abc"]),
             "decode": lambda: tok.decode([97]),
         }
+        fork_errors = {}
         for name, call in calls.items():
             try:
                 call()
             except RuntimeError as exc:
                 assert "fork" in str(exc).lower(), (name, str(exc))
+                fork_errors[name] = (type(exc), str(exc))
             else:
                 raise AssertionError(name + " reused inherited runtime")
+        # Full short encoding must reject at the binding, not wrap the error
+        # as an underlying Rust capacity error.
+        assert fork_errors["encode"] == fork_errors["encode_ordinary"], fork_errors
         print("FORK_REJECTED", mode, len(calls), flush=True)
     except BaseException:
         traceback.print_exc()
@@ -178,13 +183,13 @@ class TestInferenceRuntime(unittest.TestCase):
             p for p in (src, cls.env.get("PYTHONPATH", "")) if p
         )
 
-    def run_child(self, script, *args):
+    def run_child(self, script, *args, env=None):
         proc = subprocess.Popen(
             [sys.executable, "-c", script, self.model, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=self.env,
+            env=self.env if env is None else env,
             start_new_session=True,
         )
         try:
@@ -201,10 +206,15 @@ class TestInferenceRuntime(unittest.TestCase):
         return out
 
     def test_fork_after_each_runtime_kind_rejects_all_six_short_apis(self):
-        for mode in ("explicit", "default", "executor"):
-            with self.subTest(mode=mode):
-                out = self.run_child(FORK_CHILD, mode)
-                self.assertIn(f"FORK_REJECTED {mode} 6", out)
+        for legacy in (False, True):
+            env = self.env.copy()
+            env.pop("BBPE_VARIANT_S21_PY_SHORT", None)
+            if legacy:
+                env["BBPE_VARIANT_S21_PY_SHORT"] = "A"
+            for mode in ("explicit", "default", "executor"):
+                with self.subTest(mode=mode, legacy=legacy):
+                    out = self.run_child(FORK_CHILD, mode, env=env)
+                    self.assertIn(f"FORK_REJECTED {mode} 6", out)
 
     @unittest.skipUnless(
         sys.platform.startswith("linux")

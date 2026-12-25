@@ -18,8 +18,8 @@
 """
 
 from contextlib import contextmanager
-# R05（2026-11-20 评审）：`pyproject.toml` 声明 `requires-python = ">=3.8"`，
-# 但 `collections.abc.Iterator` 在 3.8 上**不支持运行期下标**
+# R05（2026-11-20 评审，当时最低支持 3.8；现最低支持 3.9，仍保留此约定）：
+# `collections.abc.Iterator` 在 3.8 上**不支持运行期下标**
 # （`Iterator[CancellationToken]` 会在函数定义求值时抛 TypeError ⟹ 整个包
 # import 失败）。`typing.Iterator` 在所有声明支持的版本上都可下标，
 # 故统一用它；如需在注解里使用内建泛型（`list[int]`）请配合

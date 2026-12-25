@@ -55,6 +55,62 @@
 //!
 //! [`BbpeError`] 保持可穷举以兼容现有代码；只处理特定错误的调用方建议为未知错误保留传播分支。
 
+/// 绑定成本归因用的分配计数器（仅 `bench-attribution` 构建）。
+///
+/// 用全局分配器钩子统计**整个进程**的分配次数与字节，供 Python 侧的归因脚本在
+/// 一段调用前后做差。会进入所有热路径（一次原子加），绝不用于发布产物。
+#[cfg(feature = "bench-attribution")]
+pub mod bench_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// 累计的 `(分配次数, 分配字节)`；[`reset`] 清零。
+    pub fn counts() -> (u64, u64) {
+        (
+            ALLOCS.load(Ordering::Relaxed),
+            BYTES.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn reset() {
+        ALLOCS.store(0, Ordering::Relaxed);
+        BYTES.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "bench-attribution")]
+#[global_allocator]
+static BENCH_COUNTING_ALLOC: bench_alloc::Counting = bench_alloc::Counting;
+
 pub mod cancel;
 pub mod compare;
 pub mod error;

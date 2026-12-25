@@ -119,6 +119,145 @@ fn cut_rejects_source_aliases_without_changing_model() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn bench_ab_heldout_dump_and_measurement_windows() {
+    let dir = tmpdir("bench_ab_heldout");
+    let input = dir.join("input.jsonl");
+    let output = dir.join("ids.bin");
+    // 自生成临时模型，避免依赖未纳入 git 的根目录 tests_tokenizer.json（干净检出/CI 不存在）。
+    let model_path = dir.join("model.json");
+    let model_corpus = dir.join("model_corpus.txt");
+    std::fs::write(
+        &model_corpus,
+        "zzzz zzzz hello world 你好世界 0123456789 abcdef\n".repeat(200),
+    )
+    .unwrap();
+    let mut trainer = bbpe_rs::BBPETrainer::new(bbpe_rs::TrainerConfig::new(276), None).unwrap();
+    trainer
+        .train(&bbpe_rs::CorpusReader::Text {
+            filepath: model_corpus.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    trainer.save(model_path.to_str().unwrap()).unwrap();
+    let model = model_path.to_str().unwrap();
+    let text = "zzzz zzzz zzzz zzzz";
+    std::fs::write(&input, format!("{{\"text\":\"{text}\"}}\n").repeat(2)).unwrap();
+    std::fs::write(&output, b"OLD").unwrap();
+    let bench = |experiment: &str, target: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bench_ab"));
+        cmd.args([experiment, "2", "0"])
+            .env("BBPE_AB_INPUT", &input)
+            .env("BBPE_AB_MODEL", model)
+            .env("BBPE_AB_BATCH", "1")
+            .env("BBPE_AB_MAX", "4096")
+            .env("BBPE_AB_SHARDS", "1")
+            .env("RAYON_NUM_THREADS", "1")
+            .env("BBPE_DIAG", "1")
+            .env("BBPE_S21_NO_MEMO", "0")
+            .env("BBPE_VARIANT_S21_SINGLE_HIT", "A");
+        if let Some(target) = target {
+            cmd.env("BBPE_AB_IDS_OUT", target);
+        } else {
+            cmd.env_remove("BBPE_AB_IDS_OUT");
+        }
+        cmd.output().unwrap()
+    };
+    let rows = |out: Output| -> Vec<serde_json::Value> {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let parsed: Vec<_> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        parsed
+    };
+
+    for experiment in [
+        "i2_heldout_ordinary",
+        "s21_heldout_ordinary",
+        "s21_heldout_full",
+    ] {
+        for row in rows(bench(experiment, Some(&output))) {
+            assert_eq!(row["extra"]["batches"], 2);
+            assert!(row["extra"].get("dump_io_us").is_none());
+            assert!(row["allocs"].as_u64().unwrap() > 0);
+            assert!(row["alloc_bytes"].as_u64().unwrap() > 0);
+            if experiment != "s21_heldout_full" {
+                assert!(row["extra"]["memo_hits"].as_u64().unwrap() > 0);
+                assert!(row["extra"]["memo_misses"].as_u64().unwrap() > 0);
+            }
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), b"OLD");
+    }
+
+    let tok = bbpe_rs::BBPETokenizer::load(model).unwrap();
+    let encoded = tok
+        .encode_checked(&format!("{text}\n"), &HashSet::new(), false)
+        .unwrap();
+    for (experiment, full) in [("s21_ids_dump", false), ("s21_ids_dump_full", true)] {
+        let mut expected = Vec::new();
+        for ((id, token), &(start, end)) in encoded
+            .ids
+            .iter()
+            .zip(&encoded.tokens)
+            .zip(&encoded.offsets)
+        {
+            expected.extend(id.to_le_bytes());
+            if full {
+                expected.extend((start as u64).to_le_bytes());
+                expected.extend((end as u64).to_le_bytes());
+                expected.extend((token.len() as u64).to_le_bytes());
+                expected.extend(token.as_bytes());
+            }
+        }
+        expected.extend([0xFF; 4]);
+        for row in rows(bench(experiment, Some(&output))) {
+            assert_eq!(row["extra"]["tokens"], encoded.ids.len() * 2);
+            assert!(row["extra"]["dump_io_us"].is_u64());
+            let latency = row["lat_us"].as_array().unwrap();
+            assert_eq!(latency.len(), 2);
+            let encode_ms = latency.iter().map(|v| v.as_f64().unwrap()).sum::<f64>() / 1000.0;
+            assert!((row["wall_ms"].as_f64().unwrap() - encode_ms).abs() < 0.0001);
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), expected.repeat(2));
+
+        // 两个批次都装得进缓冲区：错误只能在显式末尾 flush 时被发现。
+        #[cfg(target_os = "linux")]
+        if Path::new("/dev/full").exists() {
+            let failed = bench(experiment, Some(Path::new("/dev/full")));
+            assert!(!failed.status.success());
+            assert!(failed.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&failed.stderr).contains("刷新转储缓冲区失败"));
+        }
+    }
+
+    let missing_target = bench("s21_ids_dump", None);
+    assert!(!missing_target.status.success());
+    assert!(missing_target.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing_target.stderr).contains("BBPE_AB_IDS_OUT"));
+
+    for row in rows(bench("s21_core_micro", None)) {
+        assert_eq!(row["extra"]["memo_disabled"], 1);
+        assert_eq!(row["extra"]["memo_hits"], 0);
+        assert_eq!(row["extra"]["memo_misses"], 0);
+        assert!(row["allocs"].as_u64().unwrap() > 0);
+        assert!(row["alloc_bytes"].as_u64().unwrap() > 0);
+    }
+
+    std::fs::write(&input, []).unwrap();
+    for row in rows(bench("s21_heldout_ordinary", None)) {
+        assert_eq!(row["wall_ms"], 0.0);
+        assert_eq!(row["allocs"], 0);
+        assert_eq!(row["alloc_bytes"], 0);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// ① 全量训练：不采样 ⟹ meta.sampling 必须缺省（"全量"要能一眼看出来）
 #[test]
 fn t1_full_training_writes_no_sampling_meta() {

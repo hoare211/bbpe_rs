@@ -1,6 +1,6 @@
 [package]
 name = "bbpe_rs"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 # nit4：edition 2024 要求 Rust ≥ 1.85。声明 rust-version（MSRV）后，
 #       低版本工具链会在构建时给出明确错误，而不是一堆难懂的语法报错。
@@ -170,7 +170,7 @@ test = false
 #   小幅单线程负向信号。用户最终裁定暂不接受本次升级，已回退至基线，仅保留记录，以后再议。
 rayon = "1.12"           # 工业级并行与树状规约
 rustc-hash = "2.1"      # FxHashMap 极速哈希
-fancy-regex = "0.18"     # C2：原 "*"，钉住上界（见下方说明）
+fancy-regex = "0.22"     # §21.5 复核：0.18 → 0.22（见下方说明）
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.150"
 indicatif = "0.18.4"      # CLI 进度条
@@ -194,7 +194,7 @@ ctrlc = "3"
 
 # 设置 pyo3 为可选依赖
 [dependencies.pyo3]
-version = "0.29.0"
+version = "0.30.1"
 features = ["extension-module"]
 optional = true
 

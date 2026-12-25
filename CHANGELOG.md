@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+This release speeds up BPE encoding (five default-on core optimizations plus
+`fancy-regex` 0.22) and fixes review findings in the new lookup tables and
+short-input Python paths. The model format remains `format_version = 1`, and
+models trained with the default pre-tokenizer pattern have identical merges to
+0.6.0.
+
+### Interface compatibility and migration
+
+- Minimum Python version is now 3.9 (`requires-python >=3.9`) following the PyO3
+  0.30.1 upgrade. CPython 3.8 wheels are no longer published and CPython 3.8
+  users should stay on 0.6.0. The PyPI `cli` extra continues to pin the matching
+  `bbpe_tokenizer_cli` version.
+- `fancy-regex` is upgraded from 0.18 to 0.22. The default Chinese pre-tokenizer
+  pattern produces identical merges and token IDs on the tested corpora, but
+  custom regex patterns can segment differently under 0.22, changing token IDs
+  and offsets; pin `0.6.0` to reproduce results from the older regex engine.
+- PyO3 moves to `0.30.1` for Python extension builds. Pure Rust users building
+  with default features (`python-extension` off) are unaffected by PyO3.
+
+### Changed — encoding
+
+The five optimizations below are enabled by default and are verified on the
+default Chinese pattern to produce the same token IDs as 0.6.0. Each keeps a
+process-level A/B switch (`=A` selects the 0.6.0 behavior). Switches are
+read once per process and are for diagnostics only; leave them unset in
+production.
+
+- **I3b** base byte-pair lookups use a 65,536-entry direct table instead of
+  hashing `merges_fast` (`BBPE_VARIANT_I3B_BYTE_TABLE=A` for legacy hash lookup).
+  The table is disabled automatically for models containing negative merge
+  products.
+- **S21 compact heap item** merge candidates use 16-byte (`4 x u32`) heap items
+  instead of 24-byte items (`BBPE_VARIANT_S21_MERGE_ITEM=A` for legacy layout).
+- **S21 short-chunk workspace** chunks of at most 64 bytes use a stack workspace
+  instead of the thread-local heap workspace (`BBPE_VARIANT_S21_SHORT_CHUNK=A`).
+- **S21 single-token direct-hit table** vocabulary entries of 3–64 bytes that
+  pass load-time self-verification against reference BPE can be emitted
+  directly. Table construction is bounded by total work and a process-wide
+  concurrent worker budget; special tokens and unverified entries are excluded
+  (`BBPE_VARIANT_S21_SINGLE_HIT=A` to disable the table).
+- **S21 Python short-text path** short inputs below the interrupt-size threshold
+  run synchronously on a borrowed `&str` instead of the worker executor
+  (`BBPE_VARIANT_S21_PY_SHORT=A` for the legacy executor path).
+
+Measured on the same host and compiler (`rustc 1.100.1`, Chinese web text,
+default Chinese pattern, identical token IDs; measurements, not guarantees):
+
+- `compare_engines` (8 processes, single-thread `encode_ordinary`, ~1.07 GB
+  text, 3-round Latin-square medians): 150k model `63.25 -> 68.32 MB/s` (+8.01%),
+  100k model `64.10 -> 69.81 MB/s` (+8.91%) versus 0.6.0.
+- `bench_encode.py` (50 MiB single string): 1-thread `encode_ordinary`
+  `10.75 -> 11.99 MB/s` (+11.5%); parallel encoding improves by +13.0% / +6.5% /
+  +6.4% at 4 / 8 / 16 threads (`27.47 -> 31.05`, `42.17 -> 44.90`,
+  `56.50 -> 60.10 MB/s`). Median P50 latency `0.0770 -> 0.0719 ms` (-6.6%), peak
+  RSS essentially flat.
+- Training on the default pattern is unchanged within run-to-run variance
+  versus 0.6.0 (`48T -2.21%`, `8T +0.35%`, 1 GiB 8T `-0.03%` pure training time),
+  and trained `vocab` / `merges` / `pre_tokenizer_pattern` match 0.6.0.
+
+### Fixed
+
+- Generic merge workspace reuse now clears the binary heap before loading a new
+  chunk so stale candidates from an earlier chunk cannot leak into merges.
+- Chunk-memo state is isolated correctly when switching models, and single-hit
+  table construction enforces a process-shared concurrent worker limit
+  (including the calling thread) together with a bounded total work budget.
+- Models with negative merge products (possible when loaded with
+  `validate=false`) disable the base byte-pair direct table and other
+  ID-sign-dependent fast paths, keeping encoding identical to reference BPE.
+- Short Python `encode` / `encode_ordinary` paths now run the process-ownership
+  check before encoding, release the GIL during encoding, and preserve
+  `allowed_special` resolution semantics.
+- Benchmark-only maintenance: fixed benchmark dump side effects and allocation
+  counter accounting under `bench-attribution`; `BBPE_S21_NO_MEMO=1` is available
+  to disable the chunk memo for pure-merge microbenchmarks without changing
+  output. Attribution counters/hooks remain behind `bench-attribution` and are
+  not part of release wheels.
+
 ## [0.6.0] - 2026-12-24
 
 This release combines a training and inference performance overhaul with a
@@ -282,7 +362,8 @@ First public release.
 - CLI exit status is `0` when every corpus line is skipped; check the reported
   counters when a run produces a degenerate model.
 
-[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/hoare211/bbpe_rs/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.6.1
 [0.6.0]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.6.0
 [0.5.5]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.5
 [0.5.4]: https://github.com/hoare211/bbpe_rs/releases/tag/v0.5.4

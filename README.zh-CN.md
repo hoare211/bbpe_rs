@@ -11,7 +11,7 @@
 的分词器，并用确定性的 Rust 内核完成编解码。模型是一个普通 JSON 文件，自带
 出身信息（构建 commit、语料统计、预分词 pattern），加载时做自洽性校验。
 
-> **状态：0.6.0（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
+> **状态：0.6.1（pre-1.0）。** 模型格式已稳定；公开 API 仍可能在小版本间调整。
 
 English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README.md)。
 
@@ -33,7 +33,7 @@ English README: [README.md](https://github.com/hoare211/bbpe_rs/blob/main/README
 
 ## 快速上手
 
-环境要求：Rust 1.85+（edition 2024）；只有 Python 绑定需要 Python 3.8+。
+环境要求：Rust 1.85+（edition 2024）；只有 Python 绑定需要 Python 3.9+（Python 3.8 请使用 0.6.0）。
 
 ```bash
 git clone https://github.com/hoare211/bbpe_rs.git
@@ -151,8 +151,10 @@ Cargo 构建的 `bbpe`，可用 `command -v bbpe` 确认当前调用的是哪一
 ## 性能
 
 以下为单机 43 GB 内存 + SSD、中文网页语料、10 万词表下的实测值，仅供参考，
-不构成性能承诺。0.6.0 在 9.95 GB 语料（15 万 merges）上的端到端训练相比
-0.5.5 在 48 线程下快约 2.18 倍、8 线程下快约 1.86 倍，详见
+不构成性能承诺。另一台 141 GiB 内存机器在默认中文 pattern（token ID 完全一致）下实测，
+0.6.1 的 `encode_ordinary` 吞吐（8 进程）相比 0.6.0 提升 +8.0%（150k 词表）至
++8.9%（100k 词表），50 MiB 长串单线程编码提升 +11.5%，训练吞吐与 0.6.0 基本持平。
+`fancy-regex` 升级到 0.22 后自定义正则切分可能变化，详见
 [CHANGELOG.md](https://github.com/hoare211/bbpe_rs/blob/main/CHANGELOG.md)。
 
 | 场景 | 吞吐 |
@@ -198,8 +200,8 @@ docs/           使用说明（中文）
 
 ## 发布（维护者）
 
-推送精确的产品 tag（如 `v0.6.0`）会触发
-[`.github/workflows/pypi.yml`](.github/workflows/pypi.yml)：先运行严格发布门禁，
+推送精确的产品 tag（如 `v0.6.1`）会触发
+[`.github/workflows/pypi.yml`](https://github.com/hoare211/bbpe_rs/blob/main/.github/workflows/pypi.yml)：先运行严格发布门禁，
 再为 Python API（`bbpe_tokenizer`）和原生 CLI（`bbpe_tokenizer_cli`）分别构建各平台
 wheel 与 sdist，对每个 CLI 制品执行安装冒烟，最后通过 Trusted Publishing **先发布 CLI 包、
 再发布 API 包**。首次发布前，在 PyPI 账户侧栏的 **Publishing** 页面分别为

@@ -14,7 +14,7 @@ deterministic Rust core. A model is a plain JSON file carrying its own
 provenance (git commit, corpus statistics, pre-tokenizer pattern) and is
 validated for self-consistency on load.
 
-> **Status: 0.6.0 (pre-1.0).** The model format is stable; the public API may
+> **Status: 0.6.1 (pre-1.0).** The model format is stable; the public API may
 > still change between minor releases.
 
 中文说明见 [README.zh-CN.md](https://github.com/hoare211/bbpe_rs/blob/main/README.zh-CN.md)。
@@ -42,7 +42,7 @@ validated for self-consistency on load.
 
 ## Quick start
 
-Requirements: Rust 1.85+ (edition 2024). Python 3.8+ only for the bindings.
+Requirements: Rust 1.85+ (edition 2024). Python 3.9+ only for the bindings (Python 3.8 users: use 0.6.0).
 
 ```bash
 git clone https://github.com/hoare211/bbpe_rs.git
@@ -168,8 +168,12 @@ also on `PATH`, use `command -v bbpe` to confirm which one runs.
 
 Indicative numbers from a single 43 GB RAM machine with an SSD, Chinese
 web text, 100K vocabulary. They are measurements, not guarantees.
-End-to-end training in 0.6.0 is also substantially faster than 0.5.5 (~2.18× at
-48 threads and ~1.86× at 8 threads on a 9.95 GB sample); see
+On a separate 141 GiB RAM host with the default Chinese pattern (identical
+token IDs), 0.6.1 improves `encode_ordinary` throughput over 0.6.0 by +8.0%
+(150k model) to +8.9% (100k model) with 8 processes, and 50 MiB single-string
+1-thread encoding by +11.5%; training throughput is unchanged from 0.6.0.
+Custom regex patterns may segment differently after the `fancy-regex` 0.22
+upgrade; see
 [CHANGELOG.md](https://github.com/hoare211/bbpe_rs/blob/main/CHANGELOG.md).
 
 | Workload | Throughput |
@@ -216,8 +220,8 @@ docs/           usage manual (Chinese)
 
 ## Publishing (maintainers)
 
-Pushing an exact product tag such as `v0.6.0` triggers
-[`.github/workflows/pypi.yml`](.github/workflows/pypi.yml). The workflow runs the
+Pushing an exact product tag such as `v0.6.1` triggers
+[`.github/workflows/pypi.yml`](https://github.com/hoare211/bbpe_rs/blob/main/.github/workflows/pypi.yml). The workflow runs the
 strict release gates, builds platform wheels and sdists for both the Python API
 (`bbpe_tokenizer`) and the native CLI (`bbpe_tokenizer_cli`), installs and smoke
 tests each CLI artifact, then publishes the CLI package first and the API
